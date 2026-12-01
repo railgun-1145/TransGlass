@@ -1994,11 +1994,40 @@ unsafe fn draw_visual(overlay: HWND) {
     let old = SelectObject(mem, HGDIOBJ(dib.0));
     let buf = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
 
-    for y in 0..h {
+    // 只扫所有洞的包围盒：宝石那样整窗扫一遍太贵（大窗口 200万像素 × 每帧），
+    // bbox 外面本来就是全透明（DIB 新建时已经是 0）。
+    let mut bx0 = w;
+    let mut by0 = h;
+    let mut bx1 = 0i32;
+    let mut by1 = 0i32;
+    let mut any = false;
+    for r in &regions {
+        if r.opacity == 0 {
+            continue;
+        }
+        for (px, py) in &r.pts {
+            bx0 = bx0.min((px * w as f32) as i32);
+            by0 = by0.min((py * h as f32) as i32);
+            bx1 = bx1.max((px * w as f32) as i32);
+            by1 = by1.max((py * h as f32) as i32);
+            any = true;
+        }
+    }
+    let (x0, y0, x1, y1) = if any {
+        (
+            bx0.max(0),
+            by0.max(0),
+            (bx1 + 1).min(w),
+            (by1 + 1).min(h),
+        )
+    } else {
+        (0, 0, 0, 0)
+    };
+    for y in y0..y1 {
         let ny = (y as f32 + 0.5) / h as f32;
         let sy = ry + y - origin.1;
         let row = (y * w) as usize;
-        for x in 0..w {
+        for x in x0..x1 {
             let nx = (x as f32 + 0.5) / w as f32;
             let mut alpha = 0u32;
             for r in &regions {

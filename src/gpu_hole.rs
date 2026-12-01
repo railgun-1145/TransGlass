@@ -21,6 +21,8 @@ const WM_GPU_HIDE: u32 = WM_APP + 0x701;
 
 static GPU_HWND: AtomicIsize = AtomicIsize::new(0);
 static GPU_USING: AtomicBool = AtomicBool::new(false);
+static LAST_SCAN: std::sync::OnceLock<Mutex<Option<(std::time::Instant, isize, (i32, i32, i32, i32), isize)>>> =
+    std::sync::OnceLock::new();
 
 #[derive(Clone)]
 struct Req {
@@ -185,18 +187,38 @@ unsafe fn apply(hwnd: HWND) {
         hide_now(hwnd);
         return;
     }
-    // 目标在这一层必须露着（中心点）；被盖住就藏
+    // 目标在这一层必须露着（中心点）；被盖住就藏。
+    // z 序扫描很贵：洞位置/目标没变时 120ms 内复用上次结果。
     let cx = (l + r) / 2;
     let cy = (t + b) / 2;
-    if top_foreign_at(cx, cy) != req.target {
-        hide_now(hwnd);
-        return;
-    }
-    let source = lower_window_at(cx, cy, req.target);
-    if source == 0 {
-        hide_now(hwnd);
-        return;
-    }
+    let cached = {
+        let mut g = LAST_SCAN.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        match *g {
+            Some((at, tgt, rect, src))
+                if tgt == req.target && rect == (l, t, r, b) && at.elapsed().as_millis() < 120 =>
+            {
+                Some(src)
+            }
+            _ => None,
+        }
+    };
+    let source = if let Some(s) = cached {
+        s
+    } else {
+        if top_foreign_at(cx, cy) != req.target {
+            hide_now(hwnd);
+            return;
+        }
+        let s = lower_window_at(cx, cy, req.target);
+        if s == 0 {
+            hide_now(hwnd);
+            return;
+        }
+        if let Ok(mut g) = LAST_SCAN.get_or_init(|| Mutex::new(None)).lock() {
+            *g = Some((std::time::Instant::now(), req.target, (l, t, r, b), s));
+        }
+        s
+    };
     let mut st = match STATE.lock() {
         Ok(s) => s,
         Err(_) => return,
