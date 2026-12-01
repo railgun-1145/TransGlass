@@ -298,11 +298,8 @@ pub fn preset_names() -> Vec<String> {
     read_presets().keys().cloned().collect()
 }
 
-pub fn save_preset(hwnd: isize, name: &str) -> Result<(), String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("先起个名字".into());
-    }
+/// 保存预设；名字为空时自动取「预设N」。返回实际使用的名字。
+pub fn save_preset(hwnd: isize, name: &str) -> Result<String, String> {
     let list = REGIONS
         .lock()
         .map_err(|_| "锁失败".to_string())?
@@ -314,8 +311,24 @@ pub fn save_preset(hwnd: isize, name: &str) -> Result<(), String> {
         return Err("这个窗口还没有蒙版".into());
     }
     let mut map = read_presets();
-    map.insert(name.to_string(), list);
-    write_presets(&map)
+    let name = {
+        let n = name.trim();
+        if n.is_empty() {
+            let mut i = map.len() + 1;
+            loop {
+                let cand = format!("预设{i}");
+                if !map.contains_key(&cand) {
+                    break cand;
+                }
+                i += 1;
+            }
+        } else {
+            n.to_string()
+        }
+    };
+    map.insert(name.clone(), list);
+    write_presets(&map)?;
+    Ok(name)
 }
 
 pub fn apply_preset(hwnd: isize, name: &str) -> Result<(), String> {

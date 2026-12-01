@@ -7855,7 +7855,11 @@ impl TransGlassApp {
                 .clicked()
             {
                 self.preset_msg = match crate::regions::save_preset(target, &self.preset_name.clone()) {
-                    Ok(()) => format!("已保存 {}", self.preset_name.trim()),
+                    Ok(name) => {
+                        self.preset_name = name.clone();
+                        self.preset_pick = name.clone();
+                        format!("已保存 {name}")
+                    }
                     Err(e) => e,
                 };
             }
@@ -7885,10 +7889,14 @@ impl TransGlassApp {
                 .on_hover_text("把这个预设套到当前窗口")
                 .clicked()
             {
-                self.preset_msg = match crate::regions::apply_preset(target, &self.preset_pick.clone()) {
-                    Ok(()) => format!("已应用 {}", self.preset_pick),
-                    Err(e) => e,
-                };
+                if self.preset_pick.is_empty() {
+                    self.preset_msg = "先在下拉里选一个预设".to_string();
+                } else {
+                    self.preset_msg = match crate::regions::apply_preset(target, &self.preset_pick.clone()) {
+                        Ok(()) => format!("已应用 {}", self.preset_pick),
+                        Err(e) => e,
+                    };
+                }
             }
             if !self.preset_msg.is_empty() {
                 ui.label(egui::RichText::new(&self.preset_msg).small().weak());
