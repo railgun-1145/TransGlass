@@ -1,6 +1,6 @@
 [package]
 name = "transglass"
-version = "2.28.5"
+version = "2.29.0"
 edition = "2021"
 
 [dependencies]

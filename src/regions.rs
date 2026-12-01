@@ -28,6 +28,10 @@ const WM_VISUAL_REFRESH: u32 = WM_APP + 0x52;
 const WM_VISUAL_HIDE: u32 = WM_APP + 0x53;
 const WM_VISUAL_MASK: u32 = WM_APP + 0x54;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Region {
     /// 归一化客户区坐标
@@ -39,6 +43,8 @@ pub struct Region {
     /// 图层"眼睛"：停用后这个圈既不点透也不视觉透
     pub enabled: bool,
     /// 这个洞是不是要点击穿透（可单独关掉：只做视觉洞，鼠标不穿过）
+    /// 旧预设文件没有这个字段，默认 true，否则老预设会读不出来
+    #[serde(default = "default_true")]
     pub click_through: bool,
 }
 
@@ -333,10 +339,15 @@ pub fn save_preset(hwnd: isize, name: &str) -> Result<String, String> {
     Ok(name)
 }
 
+/// 从 UI 线程调用用这个：不等待快照重抓，避免界面卡住。
+pub fn set_regions_nowait(hwnd: isize, regions: Vec<Region>) {
+    apply_regions(hwnd, regions, false);
+}
+
 pub fn apply_preset(hwnd: isize, name: &str) -> Result<(), String> {
     let map = read_presets();
     let list = map.get(name).cloned().ok_or("没有这个预设".to_string())?;
-    set_regions(hwnd, list);
+    set_regions_nowait(hwnd, list);
     Ok(())
 }
 
@@ -530,8 +541,14 @@ pub fn enforce_at(x: i32, y: i32) {
     if !has_any {
         return;
     }
-    let Ok(map) = REGIONS.lock() else { return };
-    let Ok(mut styles) = HOLE_STYLES.lock() else { return };
+    // 先快照：REGIONS / HOLE_STYLES 的锁绝不能在跨进程调用期间持有。
+    // 否则 UI 线程每帧读选区（列表/卡片角标）会被 SetWindowLong 一起卡住。
+    let (map, mut styles) = {
+        let Ok(map) = REGIONS.lock() else { return };
+        let Ok(styles) = HOLE_STYLES.lock() else { return };
+        (map.clone(), styles.clone())
+    };
+    let mut layered_add: Vec<isize> = Vec::new();
 
     for (hwnd_val, regions) in map.iter() {
         let hwnd = HWND(*hwnd_val as *mut _);
@@ -543,8 +560,6 @@ pub fn enforce_at(x: i32, y: i32) {
         {
             if tracked {
                 styles.retain(|h| h != hwnd_val);
-            }
-            if tracked {
                 unsafe {
                     crate::remove_hole_passthrough(hwnd, false);
                 }
@@ -558,8 +573,6 @@ pub fn enforce_at(x: i32, y: i32) {
         if !valid {
             if tracked {
                 styles.retain(|h| h != hwnd_val);
-            }
-            if tracked {
                 unsafe {
                     crate::remove_hole_passthrough(hwnd, false);
                 }
@@ -570,8 +583,6 @@ pub fn enforce_at(x: i32, y: i32) {
         let Some((cx, cy, w, h)) = cached_client_rect(hwnd) else {
             if tracked {
                 styles.retain(|h| h != hwnd_val);
-            }
-            if tracked {
                 unsafe {
                     crate::remove_hole_passthrough(hwnd, false);
                 }
@@ -596,9 +607,7 @@ pub fn enforce_at(x: i32, y: i32) {
                 // WS_EX_TRANSPARENT 只有在 layered 窗口上才真的让鼠标穿过去
                 let added = unsafe { crate::add_hole_passthrough(hwnd) };
                 if added {
-                    if let Ok(mut v) = HOLE_LAYERED.lock() {
-                        v.push(*hwnd_val);
-                    }
+                    layered_add.push(*hwnd_val);
                 }
                 styles.push(*hwnd_val);
             }
@@ -608,6 +617,19 @@ pub fn enforce_at(x: i32, y: i32) {
             if !unsafe { IsHungAppWindow(hwnd).as_bool() } {
                 unsafe {
                     crate::remove_hole_passthrough(hwnd, false);
+                }
+            }
+        }
+    }
+
+    if let Ok(mut s) = HOLE_STYLES.lock() {
+        *s = styles;
+    }
+    if !layered_add.is_empty() {
+        if let Ok(mut v) = HOLE_LAYERED.lock() {
+            for h in layered_add {
+                if !v.contains(&h) {
+                    v.push(h);
                 }
             }
         }
