@@ -449,6 +449,7 @@ pub fn enforce_at(x: i32, y: i32) {
 
         if crate::selector::is_session_window(*hwnd_val)
             || crate::window_passthrough_active(*hwnd_val)
+            || crate::is_passthrough_exempt(hwnd)
         {
             if tracked {
                 styles.retain(|h| h != hwnd_val);

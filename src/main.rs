@@ -689,6 +689,32 @@ pub(crate) fn window_passthrough_active(hwnd: isize) -> bool {
         .unwrap_or(false)
 }
 
+/// 点透例外：这些进程的窗口即使在洞里也不自动加 WS_EX_TRANSPARENT。
+pub(crate) static PASSTHROUGH_EXEMPT: std::sync::RwLock<Vec<String>> =
+    std::sync::RwLock::new(Vec::new());
+
+pub(crate) fn is_passthrough_exempt(hwnd: HWND) -> bool {
+    let list = match PASSTHROUGH_EXEMPT.read() {
+        Ok(v) => v.clone(),
+        Err(_) => return false,
+    };
+    if list.is_empty() {
+        return false;
+    }
+    let Some(path) = (unsafe { process_exe_name(hwnd) }) else {
+        return false;
+    };
+    let exe = path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&path)
+        .to_ascii_lowercase();
+    list.iter().any(|e| {
+        let e = e.trim().to_ascii_lowercase();
+        !e.is_empty() && (exe == e || exe.contains(&e))
+    })
+}
+
 /// 输入设备类别：0 鼠标，1 笔/数位板，2 触摸，3 其它 HID
 #[derive(Clone)]
 pub(crate) struct InputDev {
@@ -3703,6 +3729,9 @@ fn main() -> Result<(), eframe::Error> {
     spawn_quit_listener();
     load_ball_tex();
     let boot_state = load_ui_state();
+    if let Ok(mut g) = PASSTHROUGH_EXEMPT.write() {
+        *g = boot_state.passthrough_exempt.clone().unwrap_or_default();
+    }
     load_ball_skin(boot_state.skin.as_deref(), ui_doll_model(&boot_state));
     if let Ok(mut g) = DEV_MOUSE.write() {
         *g = boot_state.input_mouse.clone();
@@ -4127,6 +4156,8 @@ struct UiState {
     doll_dblclick: Option<bool>,
     input_pen: Option<String>,
     input_tablet: Option<String>,
+    /// 点透例外（一行一个 exe 名）：这些窗口不自动点透
+    passthrough_exempt: Option<Vec<String>>,
     view_mode: Option<u8>,
     /// 兼容旧配置
     preview_rate: Option<u8>,
@@ -8271,6 +8302,42 @@ impl TransGlassApp {
                 .small()
                 .weak(),
         );
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("点透例外").size(15.0).color(TEXT_PRIMARY));
+        ui.label(
+            egui::RichText::new(
+                "一行一个进程名（如 game.exe）：这些窗口即使在洞里也不会自动点透，\n适合游戏/远程桌面这类不喜欢样式被改的程序。",
+            )
+            .small()
+            .weak(),
+        );
+        ui.add_space(6.0);
+        let mut text = self
+            .ui_state
+            .passthrough_exempt
+            .clone()
+            .unwrap_or_default()
+            .join("\n");
+        if ui
+            .add_sized(
+                [420.0, 64.0],
+                egui::TextEdit::multiline(&mut text).hint_text("game.exe"),
+            )
+            .changed()
+        {
+            let list: Vec<String> = text
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            self.ui_state.passthrough_exempt = Some(list.clone());
+            if let Ok(mut g) = PASSTHROUGH_EXEMPT.write() {
+                *g = list;
+            }
+            save_ui_state(&self.ui_state);
+        }
     }
 
     fn settings_page_window(&mut self, ui: &mut egui::Ui) {
