@@ -747,7 +747,9 @@ struct EditState {
     /// 自由工具正在采集的点（像素）
     free: Vec<(i32, i32)>,
     /// 已经画好的封闭图形（归一化）；点「确定」才写入
-    pending: Option<Vec<(f32, f32)>>,
+    pending: Vec<Vec<(f32, f32)>>,
+    /// Tab 收起顶部工具栏（不遮盖窗口顶部选区）
+    bar_hidden: bool,
     /// 「移动」工具：正在拖哪个蒙版（索引）
     move_idx: Option<usize>,
     move_last: (i32, i32),
@@ -776,7 +778,8 @@ impl Default for EditState {
             drag_from: (0, 0),
             drag_to: (0, 0),
             free: Vec::new(),
-            pending: None,
+            pending: Vec::new(),
+            bar_hidden: false,
             move_idx: None,
             move_last: (0, 0),
             resize_idx: None,
@@ -1030,7 +1033,8 @@ unsafe fn begin_edit(overlay: HWND) {
             drag_from: (0, 0),
             drag_to: (0, 0),
             free: Vec::new(),
-            pending: None,
+            pending: Vec::new(),
+            bar_hidden: false,
             move_idx: None,
             move_last: (0, 0),
             resize_idx: None,
@@ -1137,10 +1141,8 @@ fn edit_pts_mut(st: &mut EditState, i: usize) -> Option<&mut Vec<(f32, f32)>> {
     let n = st.regions.len();
     if i < n {
         Some(&mut st.regions[i].pts)
-    } else if i == n {
-        st.pending.as_mut()
     } else {
-        None
+        st.pending.get_mut(i - n)
     }
 }
 
@@ -1155,7 +1157,8 @@ unsafe fn on_down(l: LPARAM) {
     }
     let overlay = HWND(EDITOR_HWND.load(Ordering::Relaxed) as *mut _);
     let bar = bar_layout(w);
-    if y < bar.height {
+    let bar_hidden = ES.with(|e| e.borrow().bar_hidden);
+    if !bar_hidden && y < bar.height {
         match hit_bar(x, y, w) {
             1 => {
                 ES.with(|e| e.borrow_mut().tool = Tool::Rect);
@@ -1178,7 +1181,7 @@ unsafe fn on_down(l: LPARAM) {
             7 => {
                 ES.with(|e| {
                     let mut st = e.borrow_mut();
-                    st.pending = None;
+                    st.pending.clear();
                     st.free.clear();
                 });
                 redraw();
@@ -1201,7 +1204,7 @@ unsafe fn on_down(l: LPARAM) {
                 .iter()
                 .enumerate()
                 .map(|(i, r)| (i, &r.pts))
-                .chain(st.pending.as_ref().map(|p| (n, p)))
+                .chain(st.pending.iter().enumerate().map(|(k, p)| (n + k, p)))
                 .collect();
             for (i, pts) in candidates.iter() {
                 let (i, r_pts) = (*i, *pts);
@@ -1227,16 +1230,14 @@ unsafe fn on_down(l: LPARAM) {
                     .iter()
                     .position(|r| region_contains(r, nx, ny))
                     .or_else(|| {
-                        st.pending
-                            .as_ref()
-                            .and_then(|p| {
-                                region_contains(
-                                    &Region { pts: p.clone(), invert: false, opacity: 0, enabled: true, click_through: true },
-                                    nx,
-                                    ny,
-                                )
-                                .then_some(n)
-                            })
+                        st.pending.iter().enumerate().find_map(|(k, p)| {
+                            region_contains(
+                                &Region { pts: p.clone(), invert: false, opacity: 0, enabled: true, click_through: true },
+                                nx,
+                                ny,
+                            )
+                            .then_some(n + k)
+                        })
                     });
             }
         });
@@ -1252,7 +1253,6 @@ unsafe fn on_down(l: LPARAM) {
                 st.resize_idx = None;
             }
             st.dragging = true;
-            st.pending = None;
             st.free.clear();
         });
         redraw();
@@ -1264,7 +1264,6 @@ unsafe fn on_down(l: LPARAM) {
         st.dragging = true;
         st.drag_from = (x, y);
         st.drag_to = (x, y);
-        st.pending = None;
         st.free.clear();
         st.free.push((x, y));
     });
@@ -1281,7 +1280,8 @@ unsafe fn on_move(l: LPARAM) {
         return;
     }
     if !dragging {
-        let hv = if y < bar_layout(w).height {
+        let bar_hidden = ES.with(|e| e.borrow().bar_hidden);
+        let hv = if !bar_hidden && y < bar_layout(w).height {
             hit_bar(x, y, w)
         } else {
             0
@@ -1416,7 +1416,9 @@ unsafe fn on_up() {
             }
             Tool::Move => None,
         };
-        st.pending = shape;
+        if let Some(s) = shape {
+            st.pending.push(s);
+        }
     });
     redraw();
 }
@@ -1430,8 +1432,21 @@ unsafe fn on_key(vk: u32) {
     } else if vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32 {
         ES.with(|e| {
             let mut st = e.borrow_mut();
-            st.pending = None;
+            st.pending.clear();
             st.free.clear();
+        });
+        redraw();
+    } else if vk == VK_TAB.0 as u32 || vk == VK_F2.0 as u32 {
+        ES.with(|e| {
+            let mut st = e.borrow_mut();
+            st.bar_hidden = !st.bar_hidden;
+        });
+        redraw();
+    } else if vk == 'Z' as u32 && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
+        // Ctrl+Z：撤销最后一个待定形状
+        ES.with(|e| {
+            let mut st = e.borrow_mut();
+            st.pending.pop();
         });
         redraw();
     }
@@ -1442,20 +1457,22 @@ unsafe fn confirm_edit(overlay: HWND) {
     let ok = ES.with(|e| {
         let mut st = e.borrow_mut();
         let moved = st.moved;
-        match st.pending.take() {
-            None => return moved,
-            Some(pts) if pts.len() < 3 => return moved,
-            Some(pts) => {
-                st.regions.push(Region {
-                    pts,
-                    invert: false,
-                    opacity: 40,
-                    enabled: true,
-                    click_through: true,
-                });
-                return true;
+        let list: Vec<Vec<(f32, f32)>> = std::mem::take(&mut st.pending);
+        let mut any = false;
+        for pts in list {
+            if pts.len() < 3 {
+                continue;
             }
+            st.regions.push(Region {
+                pts,
+                invert: false,
+                opacity: 40,
+                enabled: true,
+                click_through: true,
+            });
+            any = true;
         }
+        any || moved
 
     });
     if ok {
@@ -1573,7 +1590,7 @@ unsafe fn draw_editor(overlay: HWND) {
         px[3] = 118;
     }
 
-    let (tool, pending, free, dragging, from, to, hover, regions, moved) = ES.with(|e| {
+    let (tool, pending, free, dragging, from, to, hover, regions, moved, bar_hidden) = ES.with(|e| {
         let st = e.borrow();
         (
             st.tool,
@@ -1585,6 +1602,7 @@ unsafe fn draw_editor(overlay: HWND) {
             st.hover,
             st.regions.clone(),
             st.moved,
+            st.bar_hidden,
         )
     });
 
@@ -1598,11 +1616,10 @@ unsafe fn draw_editor(overlay: HWND) {
         stroke_poly(buf, w, h, &pts, (128, 130, 136), 1);
     }
 
-    // 当前形状：已画好的 pending，或正在拖的实时预览
-    let live: Option<Vec<(f32, f32)>> = if let Some(p) = &pending {
-        Some(p.clone())
-    } else if dragging {
-        match tool {
+    // 当前形状：所有已画好的 pending + 正在拖的实时预览
+    let mut shapes: Vec<Vec<(f32, f32)>> = pending.clone();
+    if dragging {
+        let live = match tool {
             Tool::Rect => Some(rect_norm(from.0, from.1, to.0, to.1, w, h)),
             Tool::Ellipse => Some(ellipse_norm(from.0, from.1, to.0, to.1, w, h)),
             Tool::Free => {
@@ -1617,11 +1634,12 @@ unsafe fn draw_editor(overlay: HWND) {
                 }
             }
             Tool::Move => None,
+        };
+        if let Some(s) = live {
+            shapes.push(s);
         }
-    } else {
-        None
-    };
-    if let Some(shape) = &live {
+    }
+    for shape in &shapes {
         let pts: Vec<(i32, i32)> = shape
             .iter()
             .map(|(x, y)| ((x * w as f32) as i32, (y * h as f32) as i32))
@@ -1633,7 +1651,8 @@ unsafe fn draw_editor(overlay: HWND) {
         stroke_poly(buf, w, h, &pts, (47, 194, 124), 2);
     }
 
-    // 顶部工具栏
+    // 顶部工具栏（Tab 可收起，不遮盖窗口顶部）
+    if !bar_hidden {
     let bar = bar_layout(w);
     fill_rect(buf, w, 0, 0, w, bar.height, (250, 251, 252), 255);
     fill_rect(
@@ -1665,7 +1684,7 @@ unsafe fn draw_editor(overlay: HWND) {
             font,
         );
     }
-    let has_pending = pending.is_some() || moved;
+    let has_pending = !pending.is_empty() || moved;
     draw_bar_button(
         buf, mem, w, h, bar.redraw, "重画", false, false, true, hover == 7, font,
     );
@@ -1714,6 +1733,7 @@ unsafe fn draw_editor(overlay: HWND) {
         for x in 0..w {
             buf[(row + x as usize) * 4 + 3] = 255;
         }
+    }
     }
 
     let pos = POINT { x: cx, y: cy };
