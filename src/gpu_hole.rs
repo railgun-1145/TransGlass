@@ -403,8 +403,22 @@ fn decompose(polys: &[Vec<(f32, f32)>], cx: i32, cy: i32, cw: i32, ch: i32) -> V
         if px1 <= px0 || py1 <= py0 {
             continue;
         }
-        // 4 点轴对齐矩形 → 一条带
-        if poly.len() == 4 {
+        // 4 点轴对齐矩形 → 一条带；四点但不是轴对齐（比如菱形）
+        // 要走下面的水平带分解，否则会把整个包围盒当成洞。
+        let axis_rect = poly.len() == 4 && {
+            let distinct = |vals: [f32; 4]| -> usize {
+                let mut u: Vec<f32> = Vec::new();
+                for v in vals {
+                    if !u.iter().any(|x| (*x - v).abs() < 1e-4) {
+                        u.push(v);
+                    }
+                }
+                u.len()
+            };
+            distinct([poly[0].0, poly[1].0, poly[2].0, poly[3].0]) <= 2
+                && distinct([poly[0].1, poly[1].1, poly[2].1, poly[3].1]) <= 2
+        };
+        if axis_rect {
             out.push((px0, py0, px1, py1));
             if out.len() >= MAX_WINS {
                 break;

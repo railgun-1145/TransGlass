@@ -1131,6 +1131,19 @@ unsafe fn prev_visible_same_band(hwnd: HWND, topmost: bool) -> isize {
     above.map(|h| h.0 as isize).unwrap_or(0)
 }
 
+/// 编辑器「移动/缩放」可以操作已保存的蒙版，也可以操作刚画好、
+/// 还没确定的待定形状（索引 = regions.len()）。
+fn edit_pts_mut(st: &mut EditState, i: usize) -> Option<&mut Vec<(f32, f32)>> {
+    let n = st.regions.len();
+    if i < n {
+        Some(&mut st.regions[i].pts)
+    } else if i == n {
+        st.pending.as_mut()
+    } else {
+        None
+    }
+}
+
 unsafe fn on_down(l: LPARAM) {
     let (x, y) = mouse_xy(l);
     let (w, h) = ES.with(|e| {
@@ -1182,9 +1195,18 @@ unsafe fn on_down(l: LPARAM) {
         let (mut idx, mut resize) = (None, None);
         ES.with(|e| {
             let st = e.borrow();
-            for (i, r) in st.regions.iter().enumerate() {
+            let n = st.regions.len();
+            let candidates: Vec<(usize, &Vec<(f32, f32)>)> = st
+                .regions
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (i, &r.pts))
+                .chain(st.pending.as_ref().map(|p| (n, p)))
+                .collect();
+            for (i, pts) in candidates.iter() {
+                let (i, r_pts) = (*i, *pts);
                 let (mut l, mut t0, mut rr, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                for (px, py) in &r.pts {
+                for (px, py) in r_pts {
                     l = l.min(*px);
                     t0 = t0.min(*py);
                     rr = rr.max(*px);
@@ -1200,7 +1222,22 @@ unsafe fn on_down(l: LPARAM) {
                 }
             }
             if resize.is_none() {
-                idx = st.regions.iter().position(|r| region_contains(r, nx, ny));
+                idx = st
+                    .regions
+                    .iter()
+                    .position(|r| region_contains(r, nx, ny))
+                    .or_else(|| {
+                        st.pending
+                            .as_ref()
+                            .and_then(|p| {
+                                region_contains(
+                                    &Region { pts: p.clone(), invert: false, opacity: 0, enabled: true, click_through: true },
+                                    nx,
+                                    ny,
+                                )
+                                .then_some(n)
+                            })
+                    });
             }
         });
         ES.with(|e| {
@@ -1279,8 +1316,8 @@ unsafe fn on_move(l: LPARAM) {
             }
             if r - l > 0.005 && b - t1 > 0.005 {
                 let (ow, oh) = ((r0 - l0).max(1e-4), (b0 - t0).max(1e-4));
-                if let Some(reg) = st.regions.get_mut(i) {
-                    for p in reg.pts.iter_mut() {
+                if let Some(pts) = edit_pts_mut(&mut st, i) {
+                    for p in pts.iter_mut() {
                         p.0 = (l + (p.0 - l0) / ow * (r - l)).clamp(0.0, 1.0);
                         p.1 = (t1 + (p.1 - t0) / oh * (b - t1)).clamp(0.0, 1.0);
                     }
@@ -1296,8 +1333,8 @@ unsafe fn on_move(l: LPARAM) {
             let (w, h) = (st.screen.2.max(1), st.screen.3.max(1));
             let dx = (x - lx) as f32 / w as f32;
             let dy = (y - ly) as f32 / h as f32;
-            if let Some(r) = st.regions.get_mut(i) {
-                for p in r.pts.iter_mut() {
+            if let Some(pts) = edit_pts_mut(&mut st, i) {
+                for p in pts.iter_mut() {
                     p.0 = (p.0 + dx).clamp(0.0, 1.0);
                     p.1 = (p.1 + dy).clamp(0.0, 1.0);
                 }
@@ -1872,14 +1909,24 @@ unsafe fn capture_visual(overlay: HWND, target: isize) {
 
     // 主界面绝不能出现在洞里：抓下层快照前无条件藏起来（目标 hwnd 可能和面板里的不是同一个，
     // 用"矩形相交"判断会漏掉，结果面板被拍进洞里、洞上浮出一块自己的 UI）。
+    // 只有主界面真的压在目标客户区上时才藏它：无条件藏会让每次画选区都闪一下。
+    // 快照是全屏幕的，但洞只在目标客户区里，所以只要这块区域没被主界面盖住就不用藏。
     let root = crate::main_window_handle();
     let root_hwnd = HWND(root as *mut _);
     let mut main_hidden = false;
     let mut main_was_foreground = false;
     if root != 0 && IsWindowVisible(root_hwnd).as_bool() && !IsIconic(root_hwnd).as_bool() {
-        main_was_foreground = GetForegroundWindow() == root_hwnd;
-        let _ = ShowWindow(root_hwnd, SW_HIDE);
-        main_hidden = true;
+        let mut rr = RECT::default();
+        let overlaps = GetWindowRect(root_hwnd, &mut rr).is_ok()
+            && rr.left < cx + w
+            && rr.right > cx
+            && rr.top < cy + h
+            && rr.bottom > cy;
+        if overlaps {
+            main_was_foreground = GetForegroundWindow() == root_hwnd;
+            let _ = ShowWindow(root_hwnd, SW_HIDE);
+            main_hidden = true;
+        }
     }
 
     // 抓整块虚拟屏幕，不只抓客户区：之后窗口拖动/缩放时直接从这张图里裁，
