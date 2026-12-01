@@ -1,11 +1,11 @@
-//! GPU 实时光洞 v2：每个矩形洞一个独立的置顶小窗口 + DWM 缩略图。
+//! GPU 实时光洞 v3：任意形状按水平带拆成多个小窗口，每个窗口贴一张 DWM 缩略图。
 //!
-//! 关键教训（v1 的坑）：DWM 缩略图**不认** `SetWindowRgn` 的窗口区域（Vista 起的老问题），
-//! 给整窗贴缩略图会把整个窗口铺满。所以这里反过来：**小窗口 = 洞本身**，缩略图天然被窗口
-//! 边界裁住，不会再"整窗透明"。
+//! 背景：
+//! - DWM 缩略图**不认** `SetWindowRgn` 区域（Vista 起的老问题），所以不能"整窗贴一张"；
+//! - 但缩略图会被**窗口边界**裁住，所以把形状拆成若干矩形带、每条带一个窗口，就能近似任意形状。
+//! - 矩形洞 = 一条带，跟 v2 行为一致；椭圆/自由形状 = 若干水平带。
 //!
-//! 只支持矩形洞（编辑器画的矩形/椭圆的包围盒）；自由形状/椭圆继续走 CPU 快照回退。
-//! 失败（缩略图注册失败、下层是桌面、找不到下层窗口）时 `using()` 为 false，调用方回退 CPU。
+//! 缩略图注册失败 / 找不到下层窗口 → `using()` 为 false，调用方回退 CPU 快照方案。
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
@@ -18,31 +18,44 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_GPU_REQ: u32 = WM_APP + 0x700;
 const WM_GPU_HIDE: u32 = WM_APP + 0x701;
+const MAX_WINS: usize = 16;
 
 static GPU_HWND: AtomicIsize = AtomicIsize::new(0);
 static GPU_USING: AtomicBool = AtomicBool::new(false);
-static LAST_SCAN: std::sync::OnceLock<Mutex<Option<(std::time::Instant, isize, (i32, i32, i32, i32), isize)>>> =
-    std::sync::OnceLock::new();
 
 #[derive(Clone)]
 struct Req {
     target: isize,
-    /// 洞的屏幕矩形 (left, top, right, bottom)
-    rect: (i32, i32, i32, i32),
+    /// 归一化客户区多边形（只含 enabled 且 opacity>0 的）
+    polys: Vec<Vec<(f32, f32)>>,
     opacity: u8,
 }
 
 static REQ: Mutex<Option<Req>> = Mutex::new(None);
 
+struct Win {
+    hwnd: isize,
+    thumb: isize,
+    source: isize,
+    rect: (i32, i32, i32, i32),
+    opacity: u8,
+    rects: usize,
+}
+
+static WINS: Mutex<Vec<Win>> = Mutex::new(Vec::new());
+
+static LAST_SCAN: std::sync::OnceLock<Mutex<Option<(std::time::Instant, isize, isize)>>> =
+    std::sync::OnceLock::new();
+
 pub fn using() -> bool {
     GPU_USING.load(Ordering::Relaxed)
 }
 
-pub fn update(target: isize, rect: (i32, i32, i32, i32), opacity: u8) {
+pub fn update(target: isize, polys: Vec<Vec<(f32, f32)>>, opacity: u8) {
     if let Ok(mut r) = REQ.lock() {
         *r = Some(Req {
             target,
-            rect,
+            polys,
             opacity,
         });
     }
@@ -67,20 +80,6 @@ pub fn hide() {
     }
 }
 
-struct State {
-    thumb: isize,
-    source: isize,
-    shown_opacity: u8,
-    last_rect: (i32, i32, i32, i32),
-}
-
-static STATE: Mutex<State> = Mutex::new(State {
-    thumb: 0,
-    source: 0,
-    shown_opacity: 0,
-    last_rect: (0, 0, 0, 0),
-});
-
 pub fn init() {
     std::thread::Builder::new()
         .name("tg-gpu-hole".into())
@@ -93,7 +92,7 @@ unsafe fn thread_main() {
         Ok(h) => h,
         Err(_) => return,
     };
-    let cls = w!("TransGlassGpuHole2");
+    let cls = w!("TransGlassGpuHole3");
     let wc = WNDCLASSW {
         style: WNDCLASS_STYLES(0),
         lpfnWndProc: Some(wndproc),
@@ -102,6 +101,7 @@ unsafe fn thread_main() {
         ..Default::default()
     };
     let _ = RegisterClassW(&wc);
+    // 消息窗口：隐藏、0×0，只用来收定时器/消息
     let hwnd = match CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
         cls,
@@ -128,6 +128,34 @@ unsafe fn thread_main() {
     }
 }
 
+unsafe fn make_win(hinst: HINSTANCE) -> Option<Win> {
+    let cls = w!("TransGlassGpuHole3");
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+        cls,
+        w!(""),
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        HWND(std::ptr::null_mut()),
+        HMENU(std::ptr::null_mut()),
+        hinst,
+        None,
+    )
+    .ok()?;
+    let _ = ShowWindow(hwnd, SW_HIDE);
+    Some(Win {
+        hwnd: hwnd.0 as isize,
+        thumb: 0,
+        source: 0,
+        rect: (0, 0, 0, 0),
+        opacity: 0,
+        rects: 0,
+    })
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -137,22 +165,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            // 光标上去不能变成「转圈/等待」：固定给箭头
             if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
                 let _ = SetCursor(cur);
             }
             LRESULT(1)
         }
         WM_TIMER => {
-            apply(hwnd);
+            apply();
             LRESULT(0)
         }
         WM_GPU_REQ => {
-            apply(hwnd);
+            apply();
             LRESULT(0)
         }
         WM_GPU_HIDE => {
-            hide_now(hwnd);
+            hide_all();
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -163,143 +190,270 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
     }
 }
 
-unsafe fn hide_now(hwnd: HWND) {
+unsafe fn hide_all() {
     GPU_USING.store(false, Ordering::Relaxed);
-    if let Ok(mut st) = STATE.lock() {
-        if st.thumb != 0 {
-            let _ = DwmUnregisterThumbnail(st.thumb);
+    if let Ok(mut wins) = WINS.lock() {
+        for win in wins.iter_mut() {
+            if win.thumb != 0 {
+                let _ = DwmUnregisterThumbnail(win.thumb);
+                win.thumb = 0;
+                win.source = 0;
+            }
+            win.opacity = 0;
+            win.rects = 0;
+            let _ = ShowWindow(HWND(win.hwnd as *mut _), SW_HIDE);
         }
-        st.thumb = 0;
-        st.source = 0;
     }
-    let _ = ShowWindow(hwnd, SW_HIDE);
 }
 
-unsafe fn apply(hwnd: HWND) {
+unsafe fn apply() {
     let Some(req) = REQ.lock().ok().and_then(|mut r| r.take()) else {
         return;
     };
-    let (l, t, r, b) = req.rect;
-    if req.target == 0 || r <= l || b <= t || req.opacity == 0 {
-        hide_now(hwnd);
+    if req.target == 0 || req.polys.is_empty() || req.opacity == 0 {
+        hide_all();
         return;
     }
     let target = HWND(req.target as *mut _);
     if !IsWindow(target).as_bool() || !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool() {
-        hide_now(hwnd);
+        hide_all();
         return;
     }
-    // 目标在这一层必须露着（中心点）；被盖住就藏。
-    // z 序扫描很贵：洞位置/目标没变时 120ms 内复用上次结果。
-    let cx = (l + r) / 2;
-    let cy = (t + b) / 2;
-    let cached = {
-        let mut g = LAST_SCAN.get_or_init(|| Mutex::new(None)).lock().unwrap();
-        match *g {
-            Some((at, tgt, rect, src))
-                if tgt == req.target && rect == (l, t, r, b) && at.elapsed().as_millis() < 120 =>
-            {
-                Some(src)
+    let mut rc = RECT::default();
+    if GetClientRect(target, &mut rc).is_err() {
+        hide_all();
+        return;
+    }
+    let cw = rc.right - rc.left;
+    let ch = rc.bottom - rc.top;
+    if cw <= 0 || ch <= 0 {
+        hide_all();
+        return;
+    }
+    let mut origin = POINT { x: 0, y: 0 };
+    if !ClientToScreen(target, &mut origin).as_bool() {
+        hide_all();
+        return;
+    }
+    let (cx, cy) = (origin.x, origin.y);
+
+    // 目标在洞里必须露着（用第一个多边形的中心）
+    let Some((sx, sy)) = sample_point(&req.polys, cx, cy, cw, ch) else {
+        hide_all();
+        return;
+    };
+    if top_foreign_at(sx, sy) != req.target {
+        hide_all();
+        return;
+    }
+    // z 序扫描缓存：目标/洞中心没变时 120ms 内复用下层窗口
+    let source = {
+        let cached = {
+            let mut g = LAST_SCAN.get_or_init(|| Mutex::new(None)).lock().unwrap();
+            match *g {
+                Some((at, tgt, src)) if tgt == req.target && at.elapsed().as_millis() < 120 => {
+                    Some(src)
+                }
+                _ => None,
             }
-            _ => None,
+        };
+        match cached {
+            Some(s) => s,
+            None => {
+                let s = lower_window_at(sx, sy, req.target);
+                if s == 0 {
+                    hide_all();
+                    return;
+                }
+                if let Ok(mut g) = LAST_SCAN.get_or_init(|| Mutex::new(None)).lock() {
+                    *g = Some((std::time::Instant::now(), req.target, s));
+                }
+                s
+            }
         }
     };
-    let source = if let Some(s) = cached {
-        s
-    } else {
-        if top_foreign_at(cx, cy) != req.target {
-            hide_now(hwnd);
+
+    let rects = decompose(&req.polys, cx, cy, cw, ch);
+    if rects.is_empty() {
+        hide_all();
+        return;
+    }
+
+    let hinst = match GetModuleHandleW(None) {
+        Ok(h) => HINSTANCE(h.0),
+        Err(_) => {
+            hide_all();
             return;
         }
-        let s = lower_window_at(cx, cy, req.target);
-        if s == 0 {
-            hide_now(hwnd);
-            return;
-        }
-        if let Ok(mut g) = LAST_SCAN.get_or_init(|| Mutex::new(None)).lock() {
-            *g = Some((std::time::Instant::now(), req.target, (l, t, r, b), s));
-        }
-        s
     };
-    let mut st = match STATE.lock() {
-        Ok(s) => s,
+    let mut wins = match WINS.lock() {
+        Ok(w) => w,
         Err(_) => return,
     };
-    if st.thumb != 0 && st.source != source {
-        let _ = DwmUnregisterThumbnail(st.thumb);
-        st.thumb = 0;
-    }
-    if st.thumb == 0 {
-        match DwmRegisterThumbnail(hwnd, HWND(source as *mut _)) {
-            Ok(th) => {
-                st.thumb = th;
-                st.source = source;
-                st.shown_opacity = 0;
-            }
-            Err(_) => {
-                GPU_USING.store(false, Ordering::Relaxed);
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                return;
-            }
+    while wins.len() < rects.len() {
+        match make_win(hinst) {
+            Some(w) => wins.push(w),
+            None => break,
         }
     }
-    // 源窗口屏幕矩形 -> 小窗口客户区坐标（洞的左上角为原点）
-    let mut sr = RECT::default();
-    if GetWindowRect(HWND(source as *mut _), &mut sr).is_err() {
-        hide_now(hwnd);
-        return;
+    let mut any = false;
+    for (i, r) in rects.iter().enumerate() {
+        let Some(win) = wins.get_mut(i) else { break };
+        if win.thumb == 0 || win.source != source {
+            if win.thumb != 0 {
+                let _ = DwmUnregisterThumbnail(win.thumb);
+                win.thumb = 0;
+            }
+            match DwmRegisterThumbnail(HWND(win.hwnd as *mut _), HWND(source as *mut _)) {
+                Ok(t) => {
+                    win.thumb = t;
+                    win.source = source;
+                    win.opacity = 0;
+                    win.rects = 0;
+                }
+                Err(_) => {
+                    let _ = ShowWindow(HWND(win.hwnd as *mut _), SW_HIDE);
+                    continue;
+                }
+            }
+        }
+        let mut sr = RECT::default();
+        if GetWindowRect(HWND(source as *mut _), &mut sr).is_err() {
+            let _ = ShowWindow(HWND(win.hwnd as *mut _), SW_HIDE);
+            continue;
+        }
+        let (l, t, rr, b) = *r;
+        // 位置/透明度都没变就不重复设置
+        if IsWindowVisible(HWND(win.hwnd as *mut _)).as_bool()
+            && win.rect == (l, t, rr, b)
+            && win.opacity == req.opacity
+            && win.rects == rects.len()
+        {
+            any = true;
+            continue;
+        }
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION
+                | DWM_TNP_OPACITY
+                | DWM_TNP_VISIBLE
+                | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: RECT {
+                left: sr.left - l,
+                top: sr.top - t,
+                right: sr.right - l,
+                bottom: sr.bottom - t,
+            },
+            rcSource: RECT::default(),
+            opacity: (req.opacity as u32 * 255 / 100).min(255) as u8,
+            fVisible: TRUE,
+            fSourceClientAreaOnly: FALSE,
+        };
+        let _ = DwmUpdateThumbnailProperties(win.thumb, &props);
+        let _ = SetWindowPos(
+            HWND(win.hwnd as *mut _),
+            HWND_TOPMOST,
+            l,
+            t,
+            rr - l,
+            b - t,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = ShowWindow(HWND(win.hwnd as *mut _), SW_SHOW);
+        win.rect = (l, t, rr, b);
+        win.opacity = req.opacity;
+        win.rects = rects.len();
+        any = true;
     }
-    // 位置和透明度都没变：不必再发缩略图属性 / SetWindowPos
-    if IsWindowVisible(hwnd).as_bool()
-        && st.last_rect == (l, t, r, b)
-        && st.shown_opacity == req.opacity
-    {
-        GPU_USING.store(true, Ordering::Relaxed);
-        return;
+    // 多余窗口收起来
+    for win in wins.iter_mut().skip(rects.len()) {
+        if IsWindowVisible(HWND(win.hwnd as *mut _)).as_bool() {
+            let _ = ShowWindow(HWND(win.hwnd as *mut _), SW_HIDE);
+        }
     }
-    let props = DWM_THUMBNAIL_PROPERTIES {
-        dwFlags: DWM_TNP_RECTDESTINATION
-            | DWM_TNP_OPACITY
-            | DWM_TNP_VISIBLE
-            | DWM_TNP_SOURCECLIENTAREAONLY,
-        rcDestination: RECT {
-            left: sr.left - l,
-            top: sr.top - t,
-            right: sr.right - l,
-            bottom: sr.bottom - t,
-        },
-        rcSource: RECT::default(),
-        opacity: (req.opacity as u32 * 255 / 100) as u8,
-        fVisible: TRUE,
-        fSourceClientAreaOnly: FALSE,
-    };
-    let _ = DwmUpdateThumbnailProperties(st.thumb, &props);
-    st.shown_opacity = req.opacity;
-    st.last_rect = (l, t, r, b);
+    GPU_USING.store(any, Ordering::Relaxed);
+}
 
-    if IsWindowVisible(hwnd).as_bool() {
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            l,
-            t,
-            r - l,
-            b - t,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-    } else {
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            l,
-            t,
-            r - l,
-            b - t,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-        let _ = ShowWindow(hwnd, SW_SHOW);
+/// 把归一化多边形拆成屏幕矩形带：矩形洞一条带，任意形状按水平带近似。
+fn decompose(polys: &[Vec<(f32, f32)>], cx: i32, cy: i32, cw: i32, ch: i32) -> Vec<(i32, i32, i32, i32)> {
+    let mut out: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for poly in polys {
+        if poly.len() < 3 {
+            continue;
+        }
+        let (mut minx, mut miny, mut maxx, mut maxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (x, y) in poly {
+            minx = minx.min(*x);
+            miny = miny.min(*y);
+            maxx = maxx.max(*x);
+            maxy = maxy.max(*y);
+        }
+        let px0 = cx + (minx * cw as f32).floor() as i32;
+        let py0 = cy + (miny * ch as f32).floor() as i32;
+        let px1 = cx + (maxx * cw as f32).ceil() as i32;
+        let py1 = cy + (maxy * ch as f32).ceil() as i32;
+        if px1 <= px0 || py1 <= py0 {
+            continue;
+        }
+        // 4 点轴对齐矩形 → 一条带
+        if poly.len() == 4 {
+            out.push((px0, py0, px1, py1));
+            if out.len() >= MAX_WINS {
+                break;
+            }
+            continue;
+        }
+        let height = py1 - py0;
+        let bands = ((height / 12).max(1)).min(12);
+        let step = (height as f32 / bands as f32).max(1.0);
+        let mut y = py0 as f32;
+        while y < py1 as f32 && out.len() < MAX_WINS {
+            let yc = (y + step * 0.5).min(py1 as f32 - 0.5);
+            let ny = (yc - cy as f32) / ch as f32;
+            let mut xs: Vec<f32> = Vec::new();
+            let n = poly.len();
+            for i in 0..n {
+                let (ax, ay) = poly[i];
+                let (bx, by) = poly[(i + 1) % n];
+                if (ay > ny) != (by > ny) {
+                    let t = (ny - ay) / (by - ay);
+                    xs.push(ax + t * (bx - ax));
+                }
+            }
+            if xs.len() >= 2 {
+                let lo = xs.iter().cloned().fold(f32::MAX, f32::min);
+                let hi = xs.iter().cloned().fold(f32::MIN, f32::max);
+                let sx0 = cx + (lo * cw as f32).floor() as i32;
+                let sx1 = cx + (hi * cw as f32).ceil() as i32;
+                let sy0 = y as i32;
+                let sy1 = (y + step).min(py1 as f32) as i32;
+                if sx1 > sx0 && sy1 > sy0 {
+                    out.push((sx0.max(px0), sy0, sx1.min(px1), sy1));
+                }
+            }
+            y += step;
+        }
     }
-    GPU_USING.store(true, Ordering::Relaxed);
+    out
+}
+
+fn sample_point(polys: &[Vec<(f32, f32)>], cx: i32, cy: i32, cw: i32, ch: i32) -> Option<(i32, i32)> {
+    for poly in polys {
+        if poly.len() < 3 {
+            continue;
+        }
+        let (mut minx, mut miny, mut maxx, mut maxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (x, y) in poly {
+            minx = minx.min(*x);
+            miny = miny.min(*y);
+            maxx = maxx.max(*x);
+            maxy = maxy.max(*y);
+        }
+        return Some((
+            cx + ((minx + maxx) * 0.5 * cw as f32) as i32,
+            cy + ((miny + maxy) * 0.5 * ch as f32) as i32,
+        ));
+    }
+    None
 }
 
 unsafe fn top_foreign_at(x: i32, y: i32) -> isize {

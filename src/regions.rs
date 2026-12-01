@@ -1855,73 +1855,23 @@ unsafe fn follow_visual(overlay: HWND) {
         crate::gpu_hole::hide();
         return;
     }
-    // GPU v2：每个矩形洞一个小窗口 + DWM 缩略图（缩略图被小窗口边界自然裁住）。
-    // 非矩形或没有合适的下层窗口时自动回退 CPU。
+    // GPU v3：任意形状按水平带拆成多个小窗口 + DWM 缩略图（矩形 = 一条带）。
+    // 没有合适下层窗口时自动回退 CPU。
     {
-        let mut rect = None;
-        let mut op = 0u8;
-        let screen_rect = {
-            let hw = HWND(target as *mut _);
-            client_screen_rect(hw)
-        };
-        let (gcx, gcy, gcw, gch) = match screen_rect {
-            Some(v) => v,
-            None => {
-                let _ = ShowWindow(overlay, SW_HIDE);
-                return;
-            }
-        };
-        VS.with(|v| {
+        let (polys, op) = VS.with(|v| {
             let st = v.borrow();
+            let mut polys: Vec<Vec<(f32, f32)>> = Vec::new();
+            let mut op = 0u8;
             for r in st.regions.iter().filter(|r| r.enabled && r.opacity > 0) {
+                polys.push(r.pts.clone());
                 op = op.max(r.opacity);
-                if rect.is_none() && r.pts.len() <= 4 {
-                    let (mut minx, mut miny, mut maxx, mut maxy) =
-                        (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                    for (nx, ny) in &r.pts {
-                        minx = minx.min(*nx);
-                        miny = miny.min(*ny);
-                        maxx = maxx.max(*nx);
-                        maxy = maxy.max(*ny);
-                    }
-                    rect = Some((
-                        gcx + (minx * gcw as f32) as i32,
-                        gcy + (miny * gch as f32) as i32,
-                        gcx + (maxx * gcw as f32) as i32,
-                        gcy + (maxy * gch as f32) as i32,
-                    ));
-                }
             }
+            (polys, op)
         });
-        match rect {
-            Some(rc) if op > 0 => crate::gpu_hole::update(target, rc, op),
-            _ => crate::gpu_hole::hide(),
-        }
-    }
-    // 诊断日志（状态变化才写，不刷屏）：目标/蒙版数/透明度/窗口画面/GPU 是否生效
-    {
-        let (n_masks, op) = VS.with(|v| {
-            let st = v.borrow();
-            let n = st.regions.iter().filter(|r| r.enabled).count();
-            let op = st
-                .regions
-                .iter()
-                .filter(|r| r.enabled)
-                .map(|r| r.opacity)
-                .max()
-                .unwrap_or(0);
-            (n, op)
-        });
-        let win_ready = VS.with(|v| v.borrow().win_snap.is_some());
-        let line = format!(
-            "vis t={target} masks={n_masks} op={op} win={win_ready} gpu={}",
-            crate::gpu_hole::using()
-        );
-        if let Ok(mut last) = LOG_LAST.lock() {
-            if *last != line {
-                *last = line.clone();
-                crate::log_region_debug(&line);
-            }
+        if !polys.is_empty() && op > 0 {
+            crate::gpu_hole::update(target, polys, op);
+        } else {
+            crate::gpu_hole::hide();
         }
     }
     if crate::gpu_hole::using() {
