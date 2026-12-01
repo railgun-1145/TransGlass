@@ -55,6 +55,7 @@ static HOLE_LAYERED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
 static INIT: Once = Once::new();
 static EDITOR_HWND: AtomicIsize = AtomicIsize::new(0);
+static EDITOR_LOST: AtomicU32 = AtomicU32::new(0);
 static PENDING: Mutex<Option<isize>> = Mutex::new(None);
 
 static VISUAL_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -947,6 +948,31 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     match msg {
         WM_EDITOR_OPEN => {
             begin_edit(hwnd);
+            let _ = SetTimer(hwnd, 3, 1000, None);
+            EDITOR_LOST.store(0, Ordering::Relaxed);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            // 编辑器丢焦后 Esc/Enter 都到不了它，障挡层会一直挂在桌面上。
+            // 丢焦就抢回来；抢回失败连续十秒就自动取消。
+            let active = ES.with(|e| e.borrow().active);
+            if !active {
+                let _ = KillTimer(hwnd, 3);
+                EDITOR_LOST.store(0, Ordering::Relaxed);
+                return LRESULT(0);
+            }
+            if GetForegroundWindow() != hwnd {
+                let n = EDITOR_LOST.fetch_add(1, Ordering::Relaxed) + 1;
+                if n >= 2 {
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetFocus(hwnd);
+                }
+                if n >= 10 {
+                    end_edit(hwnd, false);
+                }
+            } else {
+                EDITOR_LOST.store(0, Ordering::Relaxed);
+            }
             LRESULT(0)
         }
         WM_SETCURSOR => {
@@ -1059,6 +1085,7 @@ unsafe fn end_edit(overlay: HWND, save: bool) {
     if !state.active {
         return;
     }
+    let _ = KillTimer(overlay, 3);
     let _ = ShowWindow(overlay, SW_HIDE);
     let _ = ReleaseCapture();
     if save {
