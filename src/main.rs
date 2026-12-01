@@ -1217,7 +1217,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
 
             // 点透选区：按当前坐标维护临时 WS_EX_TRANSPARENT，必须早于 hit_root_at，
             // 否则选区里的窗口被判定成"下层"后就走不到这里了
-            crate::regions::enforce_at(info.pt.x, info.pt.y);
+            crate::regions::request_enforce(info.pt.x, info.pt.y);
 
             PERF_TRACK_CALLS.fetch_add(1, Ordering::Relaxed);
             let root = match hit_root_at(info.pt.x, info.pt.y) {

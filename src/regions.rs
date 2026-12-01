@@ -11,7 +11,7 @@
 //! 按选区透明度混合；快照在应用/刷新时截取，下层变了需要刷新。
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, Once};
 use std::thread;
 
@@ -482,6 +482,30 @@ fn restore_layered(hwnd: isize) {
     }
 }
 
+/// 鼠标钩里不能直接做跨进程样式修改：SetWindowLong 会向目标窗口
+/// 发 WM_STYLECHANGING，对方一卡就把钩（实际上是主线程）一起卡死。
+/// 钩只记录坐标，由这个工作线程去改样式。
+static ENFORCE_REQ: AtomicI64 = AtomicI64::new(i64::MIN);
+
+pub fn request_enforce(x: i32, y: i32) {
+    ENFORCE_REQ.store(((x as i64) << 32) | (y as i64 & 0xFFFF_FFFF), Ordering::Relaxed);
+}
+
+fn spawn_enforce_worker() {
+    let _ = thread::Builder::new()
+        .name("tg-enforce".into())
+        .spawn(|| loop {
+            thread::sleep(std::time::Duration::from_millis(16));
+            let v = ENFORCE_REQ.load(Ordering::Relaxed);
+            if v == i64::MIN {
+                continue;
+            }
+            let x = (v >> 32) as i32;
+            let y = (v & 0xFFFF_FFFF) as i32;
+            enforce_at(x, y);
+        });
+}
+
 pub fn enforce_at(x: i32, y: i32) {
     // 鼠标钩里每条消息都跑这个很贵：同一个点重复来就直接跳过，
     // 并且限制到 ~60Hz，免得转圈/卡顿。洞状态只会在进出洞时变。
@@ -564,6 +588,10 @@ pub fn enforce_at(x: i32, y: i32) {
         };
 
         if inside {
+            // 卡死的窗口不改样式（改了会让 SetWindowLong 一直等它）
+            if !tracked && unsafe { IsHungAppWindow(hwnd).as_bool() } {
+                continue;
+            }
             if !tracked {
                 // WS_EX_TRANSPARENT 只有在 layered 窗口上才真的让鼠标穿过去
                 let added = unsafe { crate::add_hole_passthrough(hwnd) };
@@ -576,9 +604,11 @@ pub fn enforce_at(x: i32, y: i32) {
             }
         } else if tracked {
             styles.retain(|h| h != hwnd_val);
-            // 保留 LAYERED，只撤 TRANSPARENT
-            unsafe {
-                crate::remove_hole_passthrough(hwnd, false);
+            // 保留 LAYERED，只撤 TRANSPARENT；卡死的窗口不去动它
+            if !unsafe { IsHungAppWindow(hwnd).as_bool() } {
+                unsafe {
+                    crate::remove_hole_passthrough(hwnd, false);
+                }
             }
         }
     }
