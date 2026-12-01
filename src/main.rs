@@ -5454,6 +5454,50 @@ pub(crate) unsafe fn capture_window(hwnd: HWND) -> Option<egui::ColorImage> {
             }
         }
     }
+    // PrintWindow 失败/黑帧（Chromium/KOOK/UWP）时：窗口可见且没被盖住，
+    // 就从屏幕直接抓一份。盖住时不抓，免得预览里出现别的窗口。
+    if img.is_none() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+        let cx = rect.left + w / 2;
+        let cy = rect.top + h / 2;
+        let hit = WindowFromPoint(POINT { x: cx, y: cy });
+        let root = if hit.0.is_null() {
+            hit
+        } else {
+            GetAncestor(hit, GA_ROOT)
+        };
+        if root == hwnd {
+            use windows::Win32::Graphics::Gdi::{BitBlt, SRCCOPY};
+            if BitBlt(mem, 0, 0, w, h, screen, rect.left, rect.top, SRCCOPY).is_ok() {
+                let mut bi2: BITMAPINFO = std::mem::zeroed();
+                bi2.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bi2.bmiHeader.biWidth = w;
+                bi2.bmiHeader.biHeight = -h;
+                bi2.bmiHeader.biPlanes = 1;
+                bi2.bmiHeader.biBitCount = 32;
+                bi2.bmiHeader.biCompression = BI_RGB.0;
+                let mut buf = vec![0u8; (w * h * 4) as usize];
+                let lines = GetDIBits(
+                    mem,
+                    bmp,
+                    0,
+                    h as u32,
+                    Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                    &mut bi2,
+                    DIB_RGB_COLORS,
+                );
+                if lines > 0 {
+                    for px in buf.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                        px[3] = 255;
+                    }
+                    img = Some(egui::ColorImage::from_rgba_unmultiplied(
+                        [w as usize, h as usize],
+                        &buf,
+                    ));
+                }
+            }
+        }
+    }
     let _ = SelectObject(mem, old);
     let _ = DeleteObject(HGDIOBJ(bmp.0));
     let _ = DeleteDC(mem);
