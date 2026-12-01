@@ -1841,36 +1841,78 @@ unsafe fn capture_visual(overlay: HWND, target: isize) {
 
     let _ = ShowWindow(overlay, SW_HIDE);
     let _ = ShowWindow(hwnd, SW_HIDE);
-    thread::sleep(std::time::Duration::from_millis(80));
+    // Chromium/WebView 窗口隐藏后 DWM 还要一两帧才真正把下层合成出来，
+    // 80ms 太短会抓到黑帧——表现就是「后面是桌面时洞里变黑」。
+    let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+    thread::sleep(std::time::Duration::from_millis(150));
+    let _ = windows::Win32::Graphics::Dwm::DwmFlush();
 
-    let screen = GetDC(None);
-    let mem = CreateCompatibleDC(screen);
-    let mut bi: BITMAPINFO = std::mem::zeroed();
-    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bi.bmiHeader.biWidth = vw;
-    bi.bmiHeader.biHeight = -vh;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB.0;
-    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-    let dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, None, 0);
-
-    let mut snapshot = None;
-    if let Ok(dib) = dib {
-        let old = SelectObject(mem, HGDIOBJ(dib.0));
-        if BitBlt(mem, 0, 0, vw, vh, screen, vx, vy, SRCCOPY).is_ok() {
-            let buf = std::slice::from_raw_parts(bits as *const u8, (vw * vh * 4) as usize);
-            let mut v = buf.to_vec();
-            for px in v.chunks_exact_mut(4) {
-                px[3] = 255;
+    let capture = || -> Option<Vec<u8>> {
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(screen);
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = vw;
+        bi.bmiHeader.biHeight = -vh;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB.0;
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut out = None;
+        if let Ok(dib) = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            let old = SelectObject(mem, HGDIOBJ(dib.0));
+            if BitBlt(mem, 0, 0, vw, vh, screen, vx, vy, SRCCOPY).is_ok() {
+                let buf = std::slice::from_raw_parts(bits as *const u8, (vw * vh * 4) as usize);
+                let mut v = buf.to_vec();
+                for px in v.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+                out = Some(v);
             }
-            snapshot = Some(v);
+            SelectObject(mem, old);
+            let _ = DeleteObject(HGDIOBJ(dib.0));
         }
-        SelectObject(mem, old);
-        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        out
+    };
+
+    // 目标客户区在快照里是不是几乎全黑（黑帧检测）
+    let area_black = |v: &[u8]| -> bool {
+        let mut sum = 0u64;
+        let mut n = 0u64;
+        let step = 12i32;
+        let mut y = 0i32;
+        while y < h {
+            let mut x = 0i32;
+            while x < w {
+                let sx = cx - vx + x;
+                let sy = cy - vy + y;
+                if sx >= 0 && sy >= 0 && sx < vw && sy < vh {
+                    let i = ((sy as usize) * (vw as usize) + sx as usize) * 4;
+                    if i + 3 <= v.len() {
+                        sum += (v[i] as u64 + v[i + 1] as u64 + v[i + 2] as u64) / 3;
+                        n += 1;
+                    }
+                }
+                x += step;
+            }
+            y += step;
+        }
+        n > 0 && sum / n < 10
+    };
+
+    let mut snapshot = capture();
+    if let Some(v) = &snapshot {
+        if area_black(v) {
+            // 再等一帧重试一次
+            thread::sleep(std::time::Duration::from_millis(120));
+            let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+            if let Some(v2) = capture() {
+                snapshot = Some(v2);
+            }
+        }
     }
-    let _ = DeleteDC(mem);
-    ReleaseDC(None, screen);
 
     let _ = ShowWindow(hwnd, SW_SHOW);
     if was_foreground {

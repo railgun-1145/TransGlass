@@ -1,6 +1,6 @@
 # TransGlass 项目归档 / 上下文总结
 
-> 归档时间：2026-11-28　·　对应版本：**v2.28.2**
+> 归档时间：2026-11-28　·　对应版本：**v2.28.3**
 > 这篇是给"人"和"AI 助手"共用的：换成新对话、换台机器，读完这份就能接上手。
 
 ---
@@ -13,7 +13,7 @@
 | 仓库 | <https://github.com/railgun-1145/TransGlass>（分支 `unified`，推送目标 `master`） |
 | 发布 | <https://github.com/railgun-1145/TransGlass/releases> |
 | 教程 | [docs/使用教程.md](docs/使用教程.md)（软件里「帮助」按钮直达） |
-| 当前版本 | **v2.28.2** |
+| 当前版本 | **v2.28.3** |
 | 技术栈 | Rust 1.94 + eframe/egui 0.28 + tray-icon 0.19 + windows 0.58 + image 0.25 |
 | 形态 | 单 exe、免登录、本地运行；Inno Setup 安装包（安装路径可选） |
 | 部署目录 | `E:\新建文件夹\TransGlass\`（开发机上的实际运行位置） |
@@ -149,6 +149,7 @@ skins/*.png      9 个皮肤（alex/ari/efe/kai/makena/noor/steve/sunny/zuri）
 | 2.28.0 | **F7 蒙版预设**：面板新增「预设」行（名字 + 保存 + 下拉选择 + 应用），存 `transglass_presets.json`；`Region` 加 serde derive，预设可套用到任意窗口 |
 | 2.28.1 | **性能测试 + 定时器懒开启**：视觉洞 / GPU 洞的 16ms 定时器改成有洞才开、隐藏即关；实测空闲 CPU 9.4% → 8.1%（单核），内存 ~190MB；自检 17/19、0 警告 |
 | 2.28.2 | **预设体验修正**：名字留空也能保存（自动「预设N」），保存后下拉自动选中该预设；未选预设点应用提示「先在下拉里选一个预设」 |
+| 2.28.3 | **桌面作为下层时洞里变黑**：`capture_visual` 隐藏目标后只睡 80ms 就 BitBlt，Chromium/WebView 隐藏后 DWM 还要一两帧才合成出下层，抓到黑帧→洞里全黑。现在先 DwmFlush + 等 150ms + 再 DwmFlush，并对目标客户区做黑帧检测（黑就再等一帧重抓一次） |
 
 ---
 
@@ -324,6 +325,7 @@ gh release create v<版本> "dist\installer\TransGlass_<版本>_Setup.exe" "D:\T
 | v2.28.0 | `dist\installer\TransGlass_2.28.0_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.28.0.zip` | ✅ |
 | v2.28.1 | `dist\installer\TransGlass_2.28.1_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.28.1.zip` | ✅ |
 | v2.28.2 | `dist\installer\TransGlass_2.28.2_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.28.2.zip` | ✅ |
+| v2.28.3 | `dist\installer\TransGlass_2.28.3_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.28.3.zip` | ✅ |
 > 爱发电没有上传 API，需要人工把同一个 `TransGlass_<版本>.zip` 传上去。
 
 ---
