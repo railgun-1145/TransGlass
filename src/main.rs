@@ -642,13 +642,12 @@ pub(crate) unsafe fn add_hole_passthrough(hwnd: HWND) -> bool {
     added
 }
 
-/// 离开洞：撤掉临时点透；`added_layered` = 进入时是不是我们补的 LAYERED。
-pub(crate) unsafe fn remove_hole_passthrough(hwnd: HWND, added_layered: bool) {
+/// 离开洞：只撤掉 `WS_EX_TRANSPARENT`，**保留 LAYERED**。
+/// LAYERED 反复加/去会让一些 GPU 应用重建合成、闪屏，
+/// 等这个窗口的蒙版全部清掉时再用 `remove_our_layered` 还原。
+pub(crate) unsafe fn remove_hole_passthrough(hwnd: HWND, _added_layered: bool) {
     let cur = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-    let mut next = cur & !WS_EX_TRANSPARENT.0;
-    if added_layered {
-        next &= !WS_EX_LAYERED.0;
-    }
+    let next = cur & !WS_EX_TRANSPARENT.0;
     if next != cur {
         let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
         let _ = SetWindowPos(
@@ -661,6 +660,25 @@ pub(crate) unsafe fn remove_hole_passthrough(hwnd: HWND, added_layered: bool) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER,
         );
     }
+}
+
+/// 蒙版全部删完时：把当初为了点透补上去的 `WS_EX_LAYERED` 还原。
+pub(crate) unsafe fn remove_our_layered(hwnd: HWND) {
+    let cur = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if (cur & WS_EX_LAYERED.0) == 0 {
+        return;
+    }
+    let next = cur & !WS_EX_LAYERED.0;
+    let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+    let _ = SetWindowPos(
+        hwnd,
+        HWND(0 as *mut _),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER,
+    );
 }
 
 /// 这个窗口现在是不是"整窗点透"（鼠标或笔任一开）——点透选区在这种窗口上不生效。
@@ -7607,6 +7625,7 @@ impl TransGlassApp {
         let mut set_en: Option<(usize, bool)> = None;
         let mut set_inv: Option<(usize, bool)> = None;
         let mut set_op: Option<(usize, i32)> = None;
+        let mut set_ct: Option<(usize, bool)> = None;
         for (i, r) in regions.iter().enumerate() {
             let is_sel = i == self.ps_selected;
             let bg = if is_sel {
@@ -7673,6 +7692,14 @@ impl TransGlassApp {
                                 {
                                     pick = Some(i);
                                 }
+                                let mut ct = r.click_through;
+                                if ui
+                                    .checkbox(&mut ct, "点透")
+                                    .on_hover_text("关掉后这个洞只做视觉，鼠标不穿过")
+                                    .changed()
+                                {
+                                    set_ct = Some((i, ct));
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -7732,6 +7759,9 @@ impl TransGlassApp {
         }
         if let Some((i, op)) = set_op {
             crate::regions::update_region(target, i, None, Some(op.clamp(0, 100) as u8), None);
+        }
+        if let Some((i, ct)) = set_ct {
+            crate::regions::set_click_through(target, i, ct);
         }
         if let Some(i) = del {
             crate::regions::remove_region(target, i);

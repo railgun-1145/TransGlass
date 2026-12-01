@@ -71,12 +71,14 @@ struct State {
     thumb: isize,
     source: isize,
     shown_opacity: u8,
+    last_rect: (i32, i32, i32, i32),
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     thumb: 0,
     source: 0,
     shown_opacity: 0,
+    last_rect: (0, 0, 0, 0),
 });
 
 pub fn init() {
@@ -247,6 +249,14 @@ unsafe fn apply(hwnd: HWND) {
         hide_now(hwnd);
         return;
     }
+    // 位置和透明度都没变：不必再发缩略图属性 / SetWindowPos
+    if IsWindowVisible(hwnd).as_bool()
+        && st.last_rect == (l, t, r, b)
+        && st.shown_opacity == req.opacity
+    {
+        GPU_USING.store(true, Ordering::Relaxed);
+        return;
+    }
     let props = DWM_THUMBNAIL_PROPERTIES {
         dwFlags: DWM_TNP_RECTDESTINATION
             | DWM_TNP_OPACITY
@@ -265,6 +275,7 @@ unsafe fn apply(hwnd: HWND) {
     };
     let _ = DwmUpdateThumbnailProperties(st.thumb, &props);
     st.shown_opacity = req.opacity;
+    st.last_rect = (l, t, r, b);
 
     if IsWindowVisible(hwnd).as_bool() {
         let _ = SetWindowPos(

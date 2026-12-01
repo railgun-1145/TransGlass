@@ -38,6 +38,8 @@ pub struct Region {
     pub opacity: u8,
     /// 图层"眼睛"：停用后这个圈既不点透也不视觉透
     pub enabled: bool,
+    /// 这个洞是不是要点击穿透（可单独关掉：只做视觉洞，鼠标不穿过）
+    pub click_through: bool,
 }
 
 static REGIONS: Mutex<Vec<(isize, Vec<Region>)>> = Mutex::new(Vec::new());
@@ -157,6 +159,7 @@ pub fn clear(hwnd: isize) {
         v.retain(|(h, _)| *h != hwnd);
     }
     clear_hole_style(hwnd);
+    restore_layered(hwnd);
     hide_visual();
 }
 
@@ -190,6 +193,9 @@ fn apply_regions(hwnd: isize, regions: Vec<Region>, wait: bool) {
         }
     }
     clear_hole_style(hwnd);
+    if empty {
+        restore_layered(hwnd);
+    }
     // 即使当前透明度是 0（只点透、不改外观）也抓一张下层快照存着：
     // 之后在列表里把透明度滑块拉起来就能立刻看到视觉洞，不用重新抓屏。
     if empty {
@@ -246,6 +252,19 @@ pub fn snapshot_all() -> Vec<(isize, Vec<Region>)> {
     REGIONS.lock().map(|v| v.clone()).unwrap_or_default()
 }
 
+/// 单独开关某个蒙版的点击穿透（不改透明度）。
+pub fn set_click_through(hwnd: isize, idx: usize, on: bool) {
+    if let Ok(mut v) = REGIONS.lock() {
+        if let Some((_, regions)) = v.iter_mut().find(|(h, _)| *h == hwnd) {
+            if let Some(r) = regions.get_mut(idx) {
+                r.click_through = on;
+            }
+        }
+    }
+    clear_hole_style(hwnd);
+    refresh_visual_mask();
+}
+
 pub fn update_region(
     hwnd: isize,
     idx: usize,
@@ -293,6 +312,7 @@ pub fn remove_region(hwnd: isize, idx: usize) {
     }
     clear_hole_style(hwnd);
     if empty {
+        restore_layered(hwnd);
         hide_visual();
     } else {
         refresh_visual_mask();
@@ -316,7 +336,17 @@ fn clear_hole_style(hwnd: isize) {
             hit = true;
         }
     }
-    let added_layered = HOLE_LAYERED
+    if hit && !crate::window_passthrough_active(hwnd) {
+        unsafe {
+            // 只去掉 TRANSPARENT；LAYERED 留着，等蒙版全清理时再还原
+            crate::remove_hole_passthrough(HWND(hwnd as *mut _), false);
+        }
+    }
+}
+
+/// 蒙版全部清理后：把当初补的 LAYERED 还原（只还原我们自己加的）。
+fn restore_layered(hwnd: isize) {
+    let added = HOLE_LAYERED
         .lock()
         .map(|mut v| {
             if let Some(pos) = v.iter().position(|h| *h == hwnd) {
@@ -327,10 +357,16 @@ fn clear_hole_style(hwnd: isize) {
             }
         })
         .unwrap_or(false);
-    if hit && !crate::window_passthrough_active(hwnd) {
+    if added {
         unsafe {
-            crate::remove_hole_passthrough(HWND(hwnd as *mut _), added_layered);
+            crate::remove_our_layered(HWND(hwnd as *mut _));
         }
+    }
+    if let Ok(mut styles) = HOLE_STYLES.lock() {
+        styles.retain(|h| *h != hwnd);
+    }
+    unsafe {
+        crate::remove_hole_passthrough(HWND(hwnd as *mut _), false);
     }
 }
 
@@ -361,21 +397,6 @@ pub fn enforce_at(x: i32, y: i32) {
     let Ok(map) = REGIONS.lock() else { return };
     let Ok(mut styles) = HOLE_STYLES.lock() else { return };
 
-    // 取走「LAYERED 是我们加的」标记
-    let take_layered = |h: isize| -> bool {
-        HOLE_LAYERED
-            .lock()
-            .map(|mut v| {
-                if let Some(pos) = v.iter().position(|x| *x == h) {
-                    v.remove(pos);
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false)
-    };
-
     for (hwnd_val, regions) in map.iter() {
         let hwnd = HWND(*hwnd_val as *mut _);
         let tracked = styles.contains(hwnd_val);
@@ -386,10 +407,9 @@ pub fn enforce_at(x: i32, y: i32) {
             if tracked {
                 styles.retain(|h| h != hwnd_val);
             }
-            let added = take_layered(*hwnd_val);
-            if tracked || added {
+            if tracked {
                 unsafe {
-                    crate::remove_hole_passthrough(hwnd, added);
+                    crate::remove_hole_passthrough(hwnd, false);
                 }
             }
             continue;
@@ -402,10 +422,9 @@ pub fn enforce_at(x: i32, y: i32) {
             if tracked {
                 styles.retain(|h| h != hwnd_val);
             }
-            let added = take_layered(*hwnd_val);
-            if tracked || added {
+            if tracked {
                 unsafe {
-                    crate::remove_hole_passthrough(hwnd, added);
+                    crate::remove_hole_passthrough(hwnd, false);
                 }
             }
             continue;
@@ -415,10 +434,9 @@ pub fn enforce_at(x: i32, y: i32) {
             if tracked {
                 styles.retain(|h| h != hwnd_val);
             }
-            let added = take_layered(*hwnd_val);
-            if tracked || added {
+            if tracked {
                 unsafe {
-                    crate::remove_hole_passthrough(hwnd, added);
+                    crate::remove_hole_passthrough(hwnd, false);
                 }
             }
             continue;
@@ -427,7 +445,9 @@ pub fn enforce_at(x: i32, y: i32) {
         let inside = inside_rect && {
             let nx = (x - cx) as f32 / w as f32;
             let ny = (y - cy) as f32 / h as f32;
-            regions.iter().any(|r| region_contains(r, nx, ny))
+            regions
+                .iter()
+                .any(|r| r.enabled && r.click_through && region_contains(r, nx, ny))
         };
 
         if inside {
@@ -443,9 +463,9 @@ pub fn enforce_at(x: i32, y: i32) {
             }
         } else if tracked {
             styles.retain(|h| h != hwnd_val);
-            let added = take_layered(*hwnd_val);
+            // 保留 LAYERED，只撤 TRANSPARENT
             unsafe {
-                crate::remove_hole_passthrough(hwnd, added);
+                crate::remove_hole_passthrough(hwnd, false);
             }
         }
     }
@@ -464,7 +484,10 @@ pub fn hole_at(x: i32, y: i32) -> bool {
         }
         let nx = (x - cx) as f32 / w as f32;
         let ny = (y - cy) as f32 / h as f32;
-        if regions.iter().any(|r| region_contains(r, nx, ny)) {
+        if regions
+            .iter()
+            .any(|r| r.enabled && r.click_through && region_contains(r, nx, ny))
+        {
             return true;
         }
     }
@@ -1108,6 +1131,7 @@ unsafe fn confirm_edit(overlay: HWND) {
             // 新蒙版默认给一个看得见的半透明，用户才能立刻确认洞的位置和效果
             opacity: 40,
             enabled: true,
+            click_through: true,
         });
         true
     });
@@ -2023,18 +2047,52 @@ unsafe fn draw_visual(overlay: HWND) {
     } else {
         (0, 0, 0, 0)
     };
+    let mut row_alpha = vec![0u32; (x1 - x0).max(0) as usize];
     for y in y0..y1 {
         let ny = (y as f32 + 0.5) / h as f32;
         let sy = ry + y - origin.1;
         let row = (y * w) as usize;
-        for x in x0..x1 {
-            let nx = (x as f32 + 0.5) / w as f32;
-            let mut alpha = 0u32;
-            for r in &regions {
-                if r.opacity > 0 && region_contains(r, nx, ny) {
-                    alpha = alpha.max(r.opacity as u32);
+        // 扫描线：先算每个蒙版与这一行的交点 → 区间，把区间内像素的 alpha 标好，
+        // 再统一混合；不再逐像素遍历所有蒙版做多边形判定。
+        for v in row_alpha.iter_mut() {
+            *v = 0;
+        }
+        for r in &regions {
+            if r.opacity == 0 {
+                continue;
+            }
+            let op = r.opacity as u32;
+            let pts = &r.pts;
+            let n = pts.len();
+            if n < 3 {
+                continue;
+            }
+            let mut xs: Vec<f32> = Vec::with_capacity(n);
+            for i in 0..n {
+                let (ax, ay) = pts[i];
+                let (bx, by) = pts[(i + 1) % n];
+                if (ay > ny) != (by > ny) {
+                    let t = (ny - ay) / (by - ay);
+                    xs.push(ax + t * (bx - ax));
                 }
             }
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            for pair in xs.chunks(2) {
+                if pair.len() < 2 {
+                    break;
+                }
+                let xa = ((pair[0] * w as f32) as i32).max(x0);
+                let xb = ((pair[1] * w as f32).ceil() as i32).min(x1);
+                for x in xa..xb {
+                    let i = (x - x0) as usize;
+                    if op > row_alpha[i] {
+                        row_alpha[i] = op;
+                    }
+                }
+            }
+        }
+        for x in x0..x1 {
+            let alpha = row_alpha[(x - x0) as usize];
             let di = (row + x as usize) * 4;
             let sx = rx + x - origin.0;
             if alpha > 0 && sx >= 0 && sy >= 0 && sx < sw && sy < sh {
