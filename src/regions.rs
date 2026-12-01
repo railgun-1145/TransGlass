@@ -314,7 +314,9 @@ pub fn save_preset(hwnd: isize, name: &str) -> Result<String, String> {
     let name = {
         let n = name.trim();
         if n.is_empty() {
-            let mut i = map.len() + 1;
+            // 按当前已有个数从 1 开始找第一个没用过的编号，
+            // 删掉「预设1」后再保存会重新得到「预设1」，不会一路往后加。
+            let mut i = 1;
             loop {
                 let cand = format!("预设{i}");
                 if !map.contains_key(&cand) {

@@ -5431,11 +5431,64 @@ fn window_menu(ui: &mut egui::Ui, hwnd: isize, title: &str) {
 }
 
 /// 用 PrintWindow 抓一帧窗口缩略图（失败返回 None，卡片会显示"无预览"）
+/// 从屏幕直接抓一块（窗口可见且未被遮挡时用）。不碰 PrintWindow，不会卡 UI 线程。
+unsafe fn capture_rect_from_screen(rect: RECT, w: i32, h: i32) -> Option<egui::ColorImage> {
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        HGDIOBJ, SRCCOPY,
+    };
+    let screen = GetDC(None);
+    let mem = CreateCompatibleDC(screen);
+    let bmp = CreateCompatibleBitmap(screen, w, h);
+    let old = SelectObject(mem, HGDIOBJ(bmp.0));
+    let mut img = None;
+    if BitBlt(mem, 0, 0, w, h, screen, rect.left, rect.top, SRCCOPY).is_ok() {
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB.0;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let lines = GetDIBits(
+            mem,
+            bmp,
+            0,
+            h as u32,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
+        if lines > 0 {
+            for px in buf.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            img = Some(egui::ColorImage::from_rgba_unmultiplied(
+                [w as usize, h as usize],
+                &buf,
+            ));
+        }
+    }
+    let _ = SelectObject(mem, old);
+    let _ = DeleteObject(HGDIOBJ(bmp.0));
+    let _ = DeleteDC(mem);
+    ReleaseDC(None, screen);
+    img
+}
+
 pub(crate) unsafe fn capture_window(hwnd: HWND) -> Option<egui::ColorImage> {
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
         ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
     };
+    // 卡住的窗口不能去 PrintWindow：它会等对方窗口进程处理 WM_PRINT，
+    // 对方不响应就把我们的 UI 线程一起卡死。
+    if IsHungAppWindow(hwnd).as_bool() {
+        return None;
+    }
     let mut rect = RECT::default();
     if GetWindowRect(hwnd, &mut rect).is_err() {
         return None;
@@ -5444,6 +5497,23 @@ pub(crate) unsafe fn capture_window(hwnd: HWND) -> Option<egui::ColorImage> {
     let h = rect.bottom - rect.top;
     if w <= 0 || h <= 0 || w > 4096 || h > 4096 {
         return None;
+    }
+    // 可见且没被别的窗口盖住：直接抓屏幕。这是卡片预览的常态，
+    // 避开 PrintWindow 就不会因为对方窗口艰难而把 UI 线程卡住。
+    {
+        let cx = rect.left + w / 2;
+        let cy = rect.top + h / 2;
+        let hit = WindowFromPoint(POINT { x: cx, y: cy });
+        let root = if hit.0.is_null() {
+            hit
+        } else {
+            GetAncestor(hit, GA_ROOT)
+        };
+        if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && root == hwnd {
+            if let Some(img) = capture_rect_from_screen(rect, w, h) {
+                return Some(img);
+            }
+        }
     }
     let screen = GetDC(None);
     let mem = CreateCompatibleDC(screen);
