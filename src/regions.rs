@@ -28,7 +28,7 @@ const WM_VISUAL_REFRESH: u32 = WM_APP + 0x52;
 const WM_VISUAL_HIDE: u32 = WM_APP + 0x53;
 const WM_VISUAL_MASK: u32 = WM_APP + 0x54;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Region {
     /// 归一化客户区坐标
     pub pts: Vec<(f32, f32)>,
@@ -274,6 +274,57 @@ pub fn snapshot_all() -> Vec<(isize, Vec<Region>)> {
 }
 
 /// 单独开关某个蒙版的点击穿透（不改透明度）。
+// ---------- 蒙版预设（F7）：存成 JSON，可套用到别的窗口 ----------
+
+fn presets_path() -> std::path::PathBuf {
+    crate::get_config_path().with_file_name("transglass_presets.json")
+}
+
+type PresetMap = std::collections::BTreeMap<String, Vec<Region>>;
+
+fn read_presets() -> PresetMap {
+    std::fs::read_to_string(presets_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
+fn write_presets(map: &PresetMap) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+    std::fs::write(presets_path(), text).map_err(|e| e.to_string())
+}
+
+pub fn preset_names() -> Vec<String> {
+    read_presets().keys().cloned().collect()
+}
+
+pub fn save_preset(hwnd: isize, name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("先起个名字".into());
+    }
+    let list = REGIONS
+        .lock()
+        .map_err(|_| "锁失败".to_string())?
+        .iter()
+        .find(|(h, _)| *h == hwnd)
+        .map(|(_, r)| r.clone())
+        .unwrap_or_default();
+    if list.is_empty() {
+        return Err("这个窗口还没有蒙版".into());
+    }
+    let mut map = read_presets();
+    map.insert(name.to_string(), list);
+    write_presets(&map)
+}
+
+pub fn apply_preset(hwnd: isize, name: &str) -> Result<(), String> {
+    let map = read_presets();
+    let list = map.get(name).cloned().ok_or("没有这个预设".to_string())?;
+    set_regions(hwnd, list);
+    Ok(())
+}
+
 /// 调整蒙版顺序（z 序）：与前一个交换 = 上移，与后一个交换 = 下移。
 pub fn move_mask(hwnd: isize, idx: usize, up: bool) {
     if let Ok(mut v) = REGIONS.lock() {

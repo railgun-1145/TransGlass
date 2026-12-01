@@ -1726,6 +1726,10 @@ struct TransGlassApp {
     ps_selected: usize,
     /// 预览的是哪个窗口；目标一换选中条回到第一条
     ps_target: isize,
+    /// 蒙版预设：名字 / 选中的预设 / 最后一次操作结果
+    preset_name: String,
+    preset_pick: String,
+    preset_msg: String,
     /// 设置页当前分类
     settings_tab: usize,
     /// 设置页淡入起点（切分类/刚打开时重置）
@@ -1857,6 +1861,9 @@ impl TransGlassApp {
             selected: None,
             settings_open: std::env::var_os("TRANSGLASS_OPEN_SETTINGS").is_some(),
             ps_selected: 0,
+            preset_name: String::new(),
+            preset_pick: String::new(),
+            preset_msg: String::new(),
             ps_target: 0,
             settings_tab: 0,
             settings_fade: None,
@@ -4004,7 +4011,7 @@ fn default_config() -> HotkeyConfig {
     }
 }
 
-fn get_config_path() -> PathBuf {
+pub(crate) fn get_config_path() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
     exe.parent()
         .unwrap_or_else(|| std::path::Path::new("."))
@@ -7833,6 +7840,60 @@ impl TransGlassApp {
         if BALL_ADJ_MODE.load(Ordering::Relaxed) > n as isize {
             BALL_ADJ_MODE.store(0, Ordering::Relaxed);
         }
+        // 蒙版预设：保存当前窗口的蒙版组合 / 套用到别的窗口
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("预设").small().weak());
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preset_name)
+                    .hint_text("名字")
+                    .desired_width(64.0),
+            );
+            if ui
+                .small_button("保存")
+                .on_hover_text("把当前窗口的蒙版存成预设")
+                .clicked()
+            {
+                self.preset_msg = match crate::regions::save_preset(target, &self.preset_name.clone()) {
+                    Ok(()) => format!("已保存 {}", self.preset_name.trim()),
+                    Err(e) => e,
+                };
+            }
+            let names = crate::regions::preset_names();
+            egui::ComboBox::from_id_source("preset_pick")
+                .width(104.0)
+                .selected_text(if self.preset_pick.is_empty() {
+                    "选择预设".to_string()
+                } else {
+                    self.preset_pick.clone()
+                })
+                .show_ui(ui, |ui| {
+                    for n in &names {
+                        if ui
+                            .selectable_label(self.preset_pick == *n, n)
+                            .clicked()
+                        {
+                            self.preset_pick = n.clone();
+                        }
+                    }
+                    if names.is_empty() {
+                        ui.label(egui::RichText::new("（还没有预设）").small().weak());
+                    }
+                });
+            if ui
+                .small_button("应用")
+                .on_hover_text("把这个预设套到当前窗口")
+                .clicked()
+            {
+                self.preset_msg = match crate::regions::apply_preset(target, &self.preset_pick.clone()) {
+                    Ok(()) => format!("已应用 {}", self.preset_pick),
+                    Err(e) => e,
+                };
+            }
+            if !self.preset_msg.is_empty() {
+                ui.label(egui::RichText::new(&self.preset_msg).small().weak());
+            }
+        });
         // 蒙版可能存在"别的窗口"上（微信等多窗口程序里，点选的目标和画蒙版的窗口未必是同一个）。
         // 这里把其他有蒙版的窗口列出来，点一下就能切过去管理。
         let others: Vec<(isize, usize)> = crate::regions::mask_windows()
