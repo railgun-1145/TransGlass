@@ -120,7 +120,8 @@ unsafe fn thread_main() {
         Err(_) => return,
     };
     GPU_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-    let _ = SetTimer(hwnd, 1, 16, None);
+    let _ = WINS_HWND.set(hwnd.0 as isize);
+    // 计时器懒开：有洞要跟才开，全部隐藏后关掉
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).as_bool() {
         let _ = TranslateMessage(&msg);
@@ -190,8 +191,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
     }
 }
 
+static WINS_HWND: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+
 unsafe fn hide_all() {
     GPU_USING.store(false, Ordering::Relaxed);
+    if let Some(h) = WINS_HWND.get() {
+        let _ = KillTimer(HWND(*h as *mut _), 1);
+    }
     if let Ok(mut wins) = WINS.lock() {
         for win in wins.iter_mut() {
             if win.thumb != 0 {
@@ -359,6 +365,9 @@ unsafe fn apply() {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         let _ = ShowWindow(HWND(win.hwnd as *mut _), SW_SHOW);
+        if let Some(h) = WINS_HWND.get() {
+            let _ = SetTimer(HWND(*h as *mut _), 1, 16, None);
+        }
         win.rect = (l, t, rr, b);
         win.opacity = req.opacity;
         win.rects = rects.len();

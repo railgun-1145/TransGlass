@@ -1716,8 +1716,7 @@ unsafe fn visual_thread() {
         Err(_) => return,
     };
     VISUAL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-    // 50ms：拖动窗口时洞跟得更紧（内容按当前 rect 从整屏快照重裁，不重抓，所以不会闪）
-    SetTimer(hwnd, 1, 16, None);
+    // 计时器不常驻：有视觉洞时才开、隐藏时关，空转时不占 CPU
 
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1750,6 +1749,7 @@ unsafe extern "system" fn visual_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     }
                 }
                 draw_visual(hwnd);
+                let _ = SetTimer(hwnd, 1, 16, None);
                 follow_visual(hwnd);
             }
             LRESULT(0)
@@ -1757,6 +1757,7 @@ unsafe extern "system" fn visual_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         WM_VISUAL_HIDE => {
             VISUAL_HIDE_REQ.store(false, Ordering::Relaxed);
             VS.with(|v| *v.borrow_mut() = VisualState::default());
+            let _ = KillTimer(hwnd, 1);
             let _ = ShowWindow(hwnd, SW_HIDE);
             LRESULT(0)
         }
@@ -1902,6 +1903,7 @@ unsafe fn follow_visual(overlay: HWND) {
         )
     });
     if target == 0 || !has_snapshot || !has_visual {
+        let _ = KillTimer(overlay, 1);
         let _ = ShowWindow(overlay, SW_HIDE);
         crate::gpu_hole::hide();
         return;
