@@ -209,6 +209,27 @@ fn apply_regions(hwnd: isize, regions: Vec<Region>, wait: bool) {
 
 /// 所有有蒙版的窗口（hwnd, 数量），面板用来显示"其他窗口的蒙版"。
 /// 某个窗口第 idx 个蒙版的透明度（0–100），供悬浮球面板读取。
+/// 缓存窗口客户区屏幕矩形（100ms）：鼠标钩每个事件都调 3 个 Win32 API 太贵。
+static CLIENT_RECTS: Mutex<Vec<(isize, (i32, i32, i32, i32), std::time::Instant)>> =
+    Mutex::new(Vec::new());
+
+fn cached_client_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    let key = hwnd.0 as isize;
+    if let Ok(v) = CLIENT_RECTS.lock() {
+        if let Some((_, r, at)) = v.iter().find(|(h, _, _)| *h == key) {
+            if at.elapsed().as_millis() < 100 {
+                return Some(*r);
+            }
+        }
+    }
+    let r = unsafe { client_screen_rect(hwnd) }?;
+    if let Ok(mut v) = CLIENT_RECTS.lock() {
+        v.retain(|(h, _, _)| *h != key);
+        v.push((key, r, std::time::Instant::now()));
+    }
+    Some(r)
+}
+
 /// 坐标落在哪个窗口的第几个蒙版里（用于点洞同步悬浮球目标）。
 pub fn mask_at(x: i32, y: i32) -> Option<(isize, usize)> {
     let map = REGIONS.lock().ok()?;
@@ -253,6 +274,31 @@ pub fn snapshot_all() -> Vec<(isize, Vec<Region>)> {
 }
 
 /// 单独开关某个蒙版的点击穿透（不改透明度）。
+/// 调整蒙版顺序（z 序）：与前一个交换 = 上移，与后一个交换 = 下移。
+pub fn move_mask(hwnd: isize, idx: usize, up: bool) {
+    if let Ok(mut v) = REGIONS.lock() {
+        if let Some((_, regions)) = v.iter_mut().find(|(h, _)| *h == hwnd) {
+            let n = regions.len();
+            if n < 2 || idx >= n {
+                return;
+            }
+            let j = if up {
+                if idx == 0 {
+                    return;
+                }
+                idx - 1
+            } else {
+                if idx + 1 >= n {
+                    return;
+                }
+                idx + 1
+            };
+            regions.swap(idx, j);
+        }
+    }
+    refresh_visual_mask();
+}
+
 pub fn set_click_through(hwnd: isize, idx: usize, on: bool) {
     if let Ok(mut v) = REGIONS.lock() {
         if let Some((_, regions)) = v.iter_mut().find(|(h, _)| *h == hwnd) {
@@ -430,7 +476,7 @@ pub fn enforce_at(x: i32, y: i32) {
             continue;
         }
 
-        let Some((cx, cy, w, h)) = (unsafe { client_screen_rect(hwnd) }) else {
+        let Some((cx, cy, w, h)) = cached_client_rect(hwnd) else {
             if tracked {
                 styles.retain(|h| h != hwnd_val);
             }
@@ -476,7 +522,7 @@ pub fn hole_at(x: i32, y: i32) -> bool {
     let Ok(map) = REGIONS.lock() else { return false };
     for (hwnd_val, regions) in map.iter() {
         let hwnd = HWND(*hwnd_val as *mut _);
-        let Some((cx, cy, w, h)) = (unsafe { client_screen_rect(hwnd) }) else {
+        let Some((cx, cy, w, h)) = cached_client_rect(hwnd) else {
             continue;
         };
         if w <= 0 || h <= 0 || x < cx || y < cy || x >= cx + w || y >= cy + h {

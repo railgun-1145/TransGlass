@@ -7626,6 +7626,8 @@ impl TransGlassApp {
         let mut set_inv: Option<(usize, bool)> = None;
         let mut set_op: Option<(usize, i32)> = None;
         let mut set_ct: Option<(usize, bool)> = None;
+        let mut move_up: Option<usize> = None;
+        let mut move_down: Option<usize> = None;
         for (i, r) in regions.iter().enumerate() {
             let is_sel = i == self.ps_selected;
             let bg = if is_sel {
@@ -7691,6 +7693,20 @@ impl TransGlassApp {
                                     .clicked()
                                 {
                                     pick = Some(i);
+                                }
+                                if ui
+                                    .small_button("↑")
+                                    .on_hover_text("上移（后画的在上）")
+                                    .clicked()
+                                {
+                                    move_up = Some(i);
+                                }
+                                if ui
+                                    .small_button("↓")
+                                    .on_hover_text("下移")
+                                    .clicked()
+                                {
+                                    move_down = Some(i);
                                 }
                                 let mut ct = r.click_through;
                                 if ui
@@ -7762,6 +7778,12 @@ impl TransGlassApp {
         }
         if let Some((i, ct)) = set_ct {
             crate::regions::set_click_through(target, i, ct);
+        }
+        if let Some(i) = move_up {
+            crate::regions::move_mask(target, i, true);
+        }
+        if let Some(i) = move_down {
+            crate::regions::move_mask(target, i, false);
         }
         if let Some(i) = del {
             crate::regions::remove_region(target, i);
