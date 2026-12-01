@@ -1,6 +1,6 @@
 # TransGlass 项目归档 / 上下文总结
 
-> 归档时间：2026-11-28　·　对应版本：**v2.25.1**
+> 归档时间：2026-11-28　·　对应版本：**v2.26.0**
 > 这篇是给"人"和"AI 助手"共用的：换成新对话、换台机器，读完这份就能接上手。
 
 ---
@@ -13,7 +13,7 @@
 | 仓库 | <https://github.com/railgun-1145/TransGlass>（分支 `unified`，推送目标 `master`） |
 | 发布 | <https://github.com/railgun-1145/TransGlass/releases> |
 | 教程 | [docs/使用教程.md](docs/使用教程.md)（软件里「帮助」按钮直达） |
-| 当前版本 | **v2.25.1** |
+| 当前版本 | **v2.26.0** |
 | 技术栈 | Rust 1.94 + eframe/egui 0.28 + tray-icon 0.19 + windows 0.58 + image 0.25 |
 | 形态 | 单 exe、免登录、本地运行；Inno Setup 安装包（安装路径可选） |
 | 部署目录 | `E:\新建文件夹\TransGlass\`（开发机上的实际运行位置） |
@@ -143,6 +143,7 @@ skins/*.png      9 个皮肤（alex/ari/efe/kai/makena/noor/steve/sunny/zuri）
 | 2.24.2 | **卡片预览屏幕兜底**：PrintWindow 对 Chromium/KOOK/UWP 返回黑帧时，若窗口可见且没被盖住，就 BitBlt 屏幕一张做预览 |
 | 2.25.0 | **性能与点透兼容性一轮**：P1 扫描线填充、P2 常驻 LAYERED 只切 TRANSPARENT（蒙版删完才还原）、P5 GPU 无变化跳过、F1 每蒙版点透开关；新增 `docs/TODO.md` 待做清单 |
 | 2.25.1 | **P4 + F6**：窗口客户区矩形 100ms 缓存（`cached_client_rect`），鼠标钩/mask_at/hole_at 不再每次调 3 个 Win32 API；蒙版列表每行 ↑/↓ 调 z 序 |
+| 2.26.0 | **F3 蒙版可编辑**：编辑器新增「移动」工具（第 4 个工具）：拖洞内部平移、拖包围盒四角缩放；「确定」也能保存纯移动/缩放（pending 为空也行） |
 
 ---
 
@@ -312,6 +313,7 @@ gh release create v<版本> "dist\installer\TransGlass_<版本>_Setup.exe" "D:\T
 | v2.24.2 | `dist\installer\TransGlass_2.24.2_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.24.2.zip` | ✅ |
 | v2.25.0 | `dist\installer\TransGlass_2.25.0_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.25.0.zip` | ✅ |
 | v2.25.1 | `dist\installer\TransGlass_2.25.1_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.25.1.zip` | ✅ |
+| v2.26.0 | `dist\installer\TransGlass_2.26.0_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.26.0.zip` | ✅ |
 > 爱发电没有上传 API，需要人工把同一个 `TransGlass_<版本>.zip` 传上去。
 
 ---

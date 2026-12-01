@@ -601,6 +601,7 @@ enum Tool {
     Rect,
     Ellipse,
     Free,
+    Move,
 }
 
 impl Tool {
@@ -609,6 +610,7 @@ impl Tool {
             Tool::Rect => 0,
             Tool::Ellipse => 1,
             Tool::Free => 2,
+            Tool::Move => 3,
         }
     }
 }
@@ -627,6 +629,14 @@ struct EditState {
     free: Vec<(i32, i32)>,
     /// 已经画好的封闭图形（归一化）；点「确定」才写入
     pending: Option<Vec<(f32, f32)>>,
+    /// 「移动」工具：正在拖哪个蒙版（索引）
+    move_idx: Option<usize>,
+    move_last: (i32, i32),
+    /// 拖角缩放：正在缩放的蒙版 + 原 bbox + 哪个角
+    resize_idx: Option<usize>,
+    resize_box: (f32, f32, f32, f32),
+    resize_corner: u8,
+    moved: bool,
     /// 悬停的按钮：0 无、1..3 工具、4 确定、5 取消、6 重画
     hover: u8,
     was_minimized: bool,
@@ -648,6 +658,12 @@ impl Default for EditState {
             drag_to: (0, 0),
             free: Vec::new(),
             pending: None,
+            move_idx: None,
+            move_last: (0, 0),
+            resize_idx: None,
+            resize_box: (0.0, 0.0, 0.0, 0.0),
+            resize_corner: 0,
+            moved: false,
             hover: 0,
             was_minimized: false,
             prev_above: 0,
@@ -662,7 +678,7 @@ thread_local! {
 }
 
 struct BarLayout {
-    tools: [(i32, i32, i32, i32); 3],
+    tools: [(i32, i32, i32, i32); 4],
     ok: (i32, i32, i32, i32),
     cancel: (i32, i32, i32, i32),
     redraw: (i32, i32, i32, i32),
@@ -677,6 +693,7 @@ fn bar_layout(w: i32) -> BarLayout {
         (8, 8, 8 + tw, 40),
         (8 + tw + gap, 8, 8 + 2 * tw + gap, 40),
         (8 + 2 * (tw + gap), 8, 8 + 3 * tw + 2 * gap, 40),
+        (8 + 3 * (tw + gap), 8, 8 + 4 * tw + 3 * gap, 40),
     ];
     let aw = 76;
     let (y0, y1, height) = if w >= 560 { (8, 40, 52) } else { (46, 78, 88) };
@@ -708,13 +725,13 @@ fn hit_bar(x: i32, y: i32, w: i32) -> u8 {
         }
     }
     if in_rect(x, y, bar.ok) {
-        return 4;
-    }
-    if in_rect(x, y, bar.cancel) {
         return 5;
     }
-    if in_rect(x, y, bar.redraw) {
+    if in_rect(x, y, bar.cancel) {
         return 6;
+    }
+    if in_rect(x, y, bar.redraw) {
+        return 7;
     }
     0
 }
@@ -895,6 +912,12 @@ unsafe fn begin_edit(overlay: HWND) {
             drag_to: (0, 0),
             free: Vec::new(),
             pending: None,
+            move_idx: None,
+            move_last: (0, 0),
+            resize_idx: None,
+            resize_box: (0.0, 0.0, 0.0, 0.0),
+            resize_corner: 0,
+            moved: false,
             hover: 0,
             was_minimized,
             prev_above,
@@ -1014,9 +1037,13 @@ unsafe fn on_down(l: LPARAM) {
                 ES.with(|e| e.borrow_mut().tool = Tool::Free);
                 redraw();
             }
-            4 => confirm_edit(overlay),
-            5 => end_edit(overlay, false),
-            6 => {
+            4 => {
+                ES.with(|e| e.borrow_mut().tool = Tool::Move);
+                redraw();
+            }
+            5 => confirm_edit(overlay),
+            6 => end_edit(overlay, false),
+            7 => {
                 ES.with(|e| {
                     let mut st = e.borrow_mut();
                     st.pending = None;
@@ -1029,8 +1056,55 @@ unsafe fn on_down(l: LPARAM) {
         return;
     }
     let _ = SetCapture(overlay);
+    let is_move = ES.with(|e| e.borrow().tool == Tool::Move);
+    if is_move {
+        // 移动工具：点在哪个蒙版里就拖哪个
+        let (nx, ny) = ((x as f32) / w as f32, (y as f32) / h as f32);
+        let (mut idx, mut resize) = (None, None);
+        ES.with(|e| {
+            let st = e.borrow();
+            for (i, r) in st.regions.iter().enumerate() {
+                let (mut l, mut t0, mut rr, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for (px, py) in &r.pts {
+                    l = l.min(*px);
+                    t0 = t0.min(*py);
+                    rr = rr.max(*px);
+                    b = b.max(*py);
+                }
+                let corners = [(l, t0), (rr, t0), (l, b), (rr, b)];
+                for (ci, (cx, cy)) in corners.iter().enumerate() {
+                    if ((nx - cx) * w as f32).abs() < 10.0
+                        && ((ny - cy) * h as f32).abs() < 10.0
+                    {
+                        resize = Some((i, (l, t0, rr, b), ci as u8));
+                    }
+                }
+            }
+            if resize.is_none() {
+                idx = st.regions.iter().position(|r| region_contains(r, nx, ny));
+            }
+        });
+        ES.with(|e| {
+            let mut st = e.borrow_mut();
+            st.move_idx = idx;
+            st.move_last = (x, y);
+            if let Some((ri, rb, rc)) = resize {
+                st.resize_idx = Some(ri);
+                st.resize_box = rb;
+                st.resize_corner = rc;
+            } else {
+                st.resize_idx = None;
+            }
+            st.dragging = true;
+            st.pending = None;
+            st.free.clear();
+        });
+        redraw();
+        return;
+    }
     ES.with(|e| {
         let mut st = e.borrow_mut();
+        st.move_idx = None;
         st.dragging = true;
         st.drag_from = (x, y);
         st.drag_to = (x, y);
@@ -1072,6 +1146,46 @@ unsafe fn on_move(l: LPARAM) {
     }
     let changed = ES.with(|e| {
         let mut st = e.borrow_mut();
+        if let Some(i) = st.resize_idx {
+            let (l0, t0, r0, b0) = st.resize_box;
+            let (w, h) = (st.screen.2.max(1), st.screen.3.max(1));
+            let nx = (x as f32 / w as f32).clamp(0.0, 1.0);
+            let ny = (y as f32 / h as f32).clamp(0.0, 1.0);
+            let (mut l, mut t1, mut r, mut b) = (l0, t0, r0, b0);
+            match st.resize_corner {
+                0 => { l = nx; t1 = ny; }
+                1 => { r = nx; t1 = ny; }
+                2 => { l = nx; b = ny; }
+                _ => { r = nx; b = ny; }
+            }
+            if r - l > 0.005 && b - t1 > 0.005 {
+                let (ow, oh) = ((r0 - l0).max(1e-4), (b0 - t0).max(1e-4));
+                if let Some(reg) = st.regions.get_mut(i) {
+                    for p in reg.pts.iter_mut() {
+                        p.0 = (l + (p.0 - l0) / ow * (r - l)).clamp(0.0, 1.0);
+                        p.1 = (t1 + (p.1 - t0) / oh * (b - t1)).clamp(0.0, 1.0);
+                    }
+                }
+                st.resize_box = (l, t1, r, b);
+                st.moved = true;
+            }
+            return true;
+        }
+        if let Some(i) = st.move_idx {
+            let (lx, ly) = st.move_last;
+            st.move_last = (x, y);
+            let (w, h) = (st.screen.2.max(1), st.screen.3.max(1));
+            let dx = (x - lx) as f32 / w as f32;
+            let dy = (y - ly) as f32 / h as f32;
+            if let Some(r) = st.regions.get_mut(i) {
+                for p in r.pts.iter_mut() {
+                    p.0 = (p.0 + dx).clamp(0.0, 1.0);
+                    p.1 = (p.1 + dy).clamp(0.0, 1.0);
+                }
+            }
+            st.moved = true;
+            return true;
+        }
         match tool {
             Tool::Free => {
                 if let Some((lx, ly)) = st.free.last() {
@@ -1103,6 +1217,14 @@ unsafe fn on_up() {
             return;
         }
         st.dragging = false;
+        if st.resize_idx.take().is_some() {
+            st.moved = true;
+            return;
+        }
+        if st.move_idx.take().is_some() {
+            st.moved = true;
+            return;
+        }
         let (w, h) = (st.screen.2, st.screen.3);
         if w <= 0 || h <= 0 {
             return;
@@ -1136,6 +1258,7 @@ unsafe fn on_up() {
                     None
                 }
             }
+            Tool::Move => None,
         };
         st.pending = shape;
     });
@@ -1162,24 +1285,22 @@ unsafe fn on_key(vk: u32) {
 unsafe fn confirm_edit(overlay: HWND) {
     let ok = ES.with(|e| {
         let mut st = e.borrow_mut();
-        let Some(pts) = st.pending.take() else {
-            return false;
-        };
-        if pts.len() < 3 {
-            return false;
+        let moved = st.moved;
+        match st.pending.take() {
+            None => return moved,
+            Some(pts) if pts.len() < 3 => return moved,
+            Some(pts) => {
+                st.regions.push(Region {
+                    pts,
+                    invert: false,
+                    opacity: 40,
+                    enabled: true,
+                    click_through: true,
+                });
+                return true;
+            }
         }
-        st.regions.push(Region {
-            pts,
-            invert: false,
-            // 新蒙版默认只做「点击穿透」，不改变窗口外观：
-            // 视觉洞贴的是下层快照，默认打开会让人看到别的窗口文字叠在本窗口文字上，像"文字错位"。
-            // 想要视觉洞到列表里把透明度拉起来即可（会有提示）。
-            // 新蒙版默认给一个看得见的半透明，用户才能立刻确认洞的位置和效果
-            opacity: 40,
-            enabled: true,
-            click_through: true,
-        });
-        true
+
     });
     if ok {
         end_edit(overlay, true);
@@ -1296,7 +1417,7 @@ unsafe fn draw_editor(overlay: HWND) {
         px[3] = 118;
     }
 
-    let (tool, pending, free, dragging, from, to, hover, regions) = ES.with(|e| {
+    let (tool, pending, free, dragging, from, to, hover, regions, moved) = ES.with(|e| {
         let st = e.borrow();
         (
             st.tool,
@@ -1307,6 +1428,7 @@ unsafe fn draw_editor(overlay: HWND) {
             st.drag_to,
             st.hover,
             st.regions.clone(),
+            st.moved,
         )
     });
 
@@ -1338,6 +1460,7 @@ unsafe fn draw_editor(overlay: HWND) {
                     None
                 }
             }
+            Tool::Move => None,
         }
     } else {
         None
@@ -1378,7 +1501,7 @@ unsafe fn draw_editor(overlay: HWND) {
             w,
             h,
             *r,
-            ["矩形", "椭圆", "自由"][i],
+            ["矩形", "椭圆", "自由", "移动"][i],
             tool.index() == i,
             false,
             true,
@@ -1386,12 +1509,12 @@ unsafe fn draw_editor(overlay: HWND) {
             font,
         );
     }
-    let has_pending = pending.is_some();
+    let has_pending = pending.is_some() || moved;
     draw_bar_button(
-        buf, mem, w, h, bar.redraw, "重画", false, false, true, hover == 6, font,
+        buf, mem, w, h, bar.redraw, "重画", false, false, true, hover == 7, font,
     );
     draw_bar_button(
-        buf, mem, w, h, bar.cancel, "取消", false, false, true, hover == 5, font,
+        buf, mem, w, h, bar.cancel, "取消", false, false, true, hover == 6, font,
     );
     draw_bar_button(
         buf,
@@ -1403,7 +1526,7 @@ unsafe fn draw_editor(overlay: HWND) {
         false,
         true,
         has_pending,
-        hover == 4,
+        hover == 5,
         font,
     );
 
