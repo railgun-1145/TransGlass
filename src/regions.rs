@@ -173,10 +173,25 @@ pub fn clear(hwnd: isize) {
 /// 目标窗口关掉后清掉它的选区和视觉洞，别让选区 UI 一直挂着。
 pub fn prune() {
     let mut removed = false;
+    let mut dropped: Vec<isize> = Vec::new();
     if let Ok(mut v) = REGIONS.lock() {
         let before = v.len();
+        let old: Vec<isize> = v.iter().map(|(h, _)| *h).collect();
         v.retain(|(h, _)| unsafe { IsWindow(HWND(*h as *mut _)).as_bool() });
         removed = v.len() != before;
+        if removed {
+            let alive: Vec<isize> = v.iter().map(|(h, _)| *h).collect();
+            dropped = old.into_iter().filter(|h| !alive.contains(h)).collect();
+        }
+    }
+    for h in dropped {
+        // 窗口已经没了，只能把记录清掉（无法再改它的样式）
+        if let Ok(mut styles) = HOLE_STYLES.lock() {
+            styles.retain(|x| *x != h);
+        }
+        if let Ok(mut v) = HOLE_LAYERED.lock() {
+            v.retain(|x| *x != h);
+        }
     }
     if let Ok(mut styles) = HOLE_STYLES.lock() {
         styles.retain(|h| unsafe { IsWindow(HWND(*h as *mut _)).as_bool() });
@@ -955,10 +970,23 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         WM_TIMER => {
             // 编辑器丢焦后 Esc/Enter 都到不了它，障挡层会一直挂在桌面上。
             // 丢焦就抢回来；抢回失败连续十秒就自动取消。
-            let active = ES.with(|e| e.borrow().active);
+            let (active, target) = ES.with(|e| {
+                let st = e.borrow();
+                (st.active, st.hwnd)
+            });
             if !active {
                 let _ = KillTimer(hwnd, 3);
                 EDITOR_LOST.store(0, Ordering::Relaxed);
+                return LRESULT(0);
+            }
+            // 被编辑的窗口关了/隐藏了/最小化了：编辑器必须自己收掉，
+            // 不能把覆盖层留在桌面上。
+            let th = HWND(target as *mut _);
+            if !IsWindow(th).as_bool()
+                || !IsWindowVisible(th).as_bool()
+                || IsIconic(th).as_bool()
+            {
+                end_edit(hwnd, false);
                 return LRESULT(0);
             }
             if GetForegroundWindow() != hwnd {
@@ -1945,6 +1973,7 @@ unsafe fn capture_visual(overlay: HWND, target: isize) {
         return;
     }
     let Some((cx, cy, w, h)) = client_screen_rect(hwnd) else {
+        crate::gpu_hole::hide();
         let _ = ShowWindow(overlay, SW_HIDE);
         return;
     };
@@ -2136,10 +2165,13 @@ unsafe fn follow_visual(overlay: HWND) {
     }
     let hwnd = HWND(target as *mut _);
     let Some((cx, cy, cw, ch)) = client_screen_rect(hwnd) else {
+        // 目标已经没了：GPU 小窗口也必须收掉，否则会留在桌面上
+        crate::gpu_hole::hide();
         let _ = ShowWindow(overlay, SW_HIDE);
         return;
     };
     if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        crate::gpu_hole::hide();
         let _ = ShowWindow(overlay, SW_HIDE);
         return;
     }
@@ -2147,6 +2179,7 @@ unsafe fn follow_visual(overlay: HWND) {
     // 全被盖住才隐藏（以前按采样点判断，挡住一点就整块消失）。
     let base = CreateRectRgn(0, 0, 0, 0);
     if base.is_invalid() {
+        crate::gpu_hole::hide();
         let _ = ShowWindow(overlay, SW_HIDE);
         return;
     }
@@ -2173,7 +2206,11 @@ unsafe fn follow_visual(overlay: HWND) {
     let null = HWND(std::ptr::null_mut());
     let mut above = GetTopWindow(null).unwrap_or(null);
     while !above.0.is_null() && above.0 as isize != target {
-        if !crate::is_own_hwnd(above) && !crate::is_shell_hwnd(above) && IsWindowVisible(above).as_bool() {
+        if above != overlay
+            && !crate::is_hole_overlay(above)
+            && !crate::is_shell_hwnd(above)
+            && IsWindowVisible(above).as_bool()
+        {
             let mut rr = RECT::default();
             if GetWindowRect(above, &mut rr).is_ok() {
                 let clip = CreateRectRgn(rr.left - cx, rr.top - cy, rr.right - cx, rr.bottom - cy);
@@ -2189,6 +2226,7 @@ unsafe fn follow_visual(overlay: HWND) {
     let _ = GetRgnBox(base, &mut bx);
     if bx.left >= bx.right || bx.top >= bx.bottom {
         let _ = DeleteObject(HGDIOBJ(base.0));
+        crate::gpu_hole::hide();
         let _ = ShowWindow(overlay, SW_HIDE);
         return;
     }

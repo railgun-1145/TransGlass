@@ -1639,6 +1639,22 @@ unsafe fn restore_all_windows() {
     request_ui_repaint();
 }
 
+/// 只匹配「洞覆盖层」本身（CPU 覆盖层、GPU 小窗口）。
+/// 遮挡/下层判断时只能跳过它们，**不能跳过主界面/球这些自己的窗口**，
+/// 否则主界面压在目标上面时，洞还会画到主界面上。
+pub(crate) unsafe fn is_hole_overlay(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut class_buf: [u16; 128] = [0; 128];
+    let len = GetClassNameW(hwnd, &mut class_buf);
+    if len <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&class_buf[..len as usize]);
+    name.starts_with("TransGlassGpuHole") || name == "TransGlassHole"
+}
+
 pub(crate) unsafe fn is_shell_hwnd(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
         return false;

@@ -485,7 +485,7 @@ unsafe fn top_foreign_at(x: i32, y: i32) -> isize {
         Err(_) => return 0,
     };
     while !h.0.is_null() {
-        if !crate::is_own_hwnd(h) && !crate::is_shell_hwnd(h) {
+        if !crate::is_hole_overlay(h) && !crate::is_shell_hwnd(h) {
             let mut r = RECT::default();
             if IsWindowVisible(h).as_bool()
                 && GetWindowRect(h, &mut r).is_ok()
@@ -515,7 +515,7 @@ unsafe fn lower_window_at(x: i32, y: i32, target: isize) -> isize {
         let v = h.0 as isize;
         if v == target {
             passed = true;
-        } else if passed && !crate::is_own_hwnd(h) && !crate::is_shell_hwnd(h) {
+        } else if passed && !crate::is_hole_overlay(h) && !crate::is_shell_hwnd(h) {
             let mut r = RECT::default();
             if IsWindowVisible(h).as_bool()
                 && GetWindowRect(h, &mut r).is_ok()
