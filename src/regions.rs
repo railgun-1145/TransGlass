@@ -1912,6 +1912,7 @@ unsafe extern "system" fn visual_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             if target != 0 {
                 capture_visual(hwnd, target);
             }
+            let _ = SetTimer(hwnd, 1, 16, None);
             VISUAL_SEQ.fetch_add(1, Ordering::Relaxed);
             LRESULT(0)
         }
@@ -2122,6 +2123,10 @@ unsafe fn capture_visual(overlay: HWND, target: isize) {
     });
     draw_visual(overlay);
     follow_visual(overlay);
+    // 重新挂上跟随定时器：抓快照期间目标被隐藏，
+    // 定时器很可能已经在一次 early-return 里被 KillTimer 掉，
+    // 不重挂的话覆盖层就会“画一次然后冻在原地”（就是重影）。
+    let _ = SetTimer(overlay, 1, 16, None);
 }
 
 unsafe fn follow_visual(overlay: HWND) {
@@ -2135,7 +2140,9 @@ unsafe fn follow_visual(overlay: HWND) {
         )
     });
     if target == 0 || !has_snapshot || !has_visual {
-        let _ = KillTimer(overlay, 1);
+        // 不能在这里 KillTimer：一旦因为临时状态（比如抓快照时目标被隐藏）
+        // 把定时器杀了，之后没人重挂，覆盖层就会冻在原地。
+        // 只在显式关闭视觉洞（WM_VISUAL_HIDE）时才停掉。
         let _ = ShowWindow(overlay, SW_HIDE);
         crate::gpu_hole::hide();
         return;

@@ -1,6 +1,6 @@
 # TransGlass 项目归档 / 上下文总结
 
-> 归档时间：2026-11-28　·　对应版本：**v2.31.3**
+> 归档时间：2026-11-28　·　对应版本：**v2.31.5**
 > 这篇是给"人"和"AI 助手"共用的：换成新对话、换台机器，读完这份就能接上手。
 
 ---
@@ -13,7 +13,7 @@
 | 仓库 | <https://github.com/railgun-1145/TransGlass>（分支 `unified`，推送目标 `master`） |
 | 发布 | <https://github.com/railgun-1145/TransGlass/releases> |
 | 教程 | [docs/使用教程.md](docs/使用教程.md)（软件里「帮助」按钮直达） |
-| 当前版本 | **v2.31.3** |
+| 当前版本 | **v2.31.5** |
 | 技术栈 | Rust 1.94 + eframe/egui 0.28 + tray-icon 0.19 + windows 0.58 + image 0.25 |
 | 形态 | 单 exe、免登录、本地运行；Inno Setup 安装包（安装路径可选） |
 | 部署目录 | `E:\新建文件夹\TransGlass\`（开发机上的实际运行位置） |
@@ -158,6 +158,8 @@ skins/*.png      9 个皮肤（alex/ari/efe/kai/makena/noor/steve/sunny/zuri）
 | 2.31.1 | **编辑器丢焦卡死**：编辑器丢焦后 Esc/Enter 都到不了它，遮挡层会一直挂在桌面（用户看到残留框）。现在 1s 定时器：丢焦 2 次就 `SetForegroundWindow` 抢回，连续 10s 抢不回来就自动取消 |
 | 2.31.2 | **关掉窗口覆盖层还在**：① `follow_visual` 几个 early-return 只隐藏了 CPU 覆盖层、没收 GPU 小窗口；② 遮挡/下层判断跳过了**所有**自己的窗口，主界面压住目标时洞会画到主界面上；现在只跳过洞覆盖层本身。③ 编辑器在目标窗口关闭/隐藏/最小化时自动取消 |
 | 2.31.3 | **界面又卡死**：卡片预览对被遮挡的窗口还在 UI 线程走 PrintWindow（DSH 这类 WebView 一慢就拖死界面）。现在完全不走 PrintWindow：可见未遮挡→屏幕 BitBlt；遮挡→显示“无预览” |
+| 2.31.4 | **洞冻在原地/重影**：`follow_visual` 的跟随定时器会在抓快照期间（目标被隐藏）的 early-return 里被 `KillTimer`，而 `capture_visual` 画完不重挂 → 覆盖层画一次就冻住。现在抓完快照/刷新后都 `SetTimer` 重挂 |
+| 2.31.5 | **跟随定时器永不杀**：`follow_visual` 不再在 early-return 里 `KillTimer`（临时状态会把跟随永久停掉→洞冻在原地/重影）；抓後快照/刷新后都重挂定时器。实测：窗口从 (1400,470) 移到 (1250,550) 时，GPU 洞窗口跟着移 |
 
 ---
 
@@ -342,6 +344,8 @@ gh release create v<版本> "dist\installer\TransGlass_<版本>_Setup.exe" "D:\T
 | v2.31.1 | `dist\installer\TransGlass_2.31.1_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.31.1.zip` | ✅ |
 | v2.31.2 | `dist\installer\TransGlass_2.31.2_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.31.2.zip` | ✅ |
 | v2.31.3 | `dist\installer\TransGlass_2.31.3_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.31.3.zip` | ✅ |
+| v2.31.4 | `dist\installer\TransGlass_2.31.4_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.31.4.zip` | ✅ |
+| v2.31.5 | `dist\installer\TransGlass_2.31.5_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.31.5.zip` | ✅ |
 > 爱发电没有上传 API，需要人工把同一个 `TransGlass_<版本>.zip` 传上去。
 
 ---
