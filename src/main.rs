@@ -2861,7 +2861,7 @@ fn wide_reg(s: &str) -> Vec<u16> {
 }
 
 /// 窗口所属进程的 exe 名（小写，不含路径）
-unsafe fn process_exe_name(hwnd: HWND) -> Option<String> {
+pub(crate) unsafe fn process_exe_name(hwnd: HWND) -> Option<String> {
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
@@ -3832,6 +3832,12 @@ fn main() -> Result<(), eframe::Error> {
     selector::init();
     regions::init();
     gpu_hole::init();
+    // 启动后等窗口都出来了，再恢复上次的蒙版（按 exe+类名+标题找窗口）
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        regions::restore_saved_masks();
+        request_ui_repaint();
+    });
 
     thread::spawn(|| unsafe {
         HOTKEY_THREAD_ID.store(GetCurrentThreadId(), Ordering::Relaxed);

@@ -64,6 +64,8 @@ static VISUAL_HIDE_REQ: AtomicBool = AtomicBool::new(false);
 
 pub fn init() {
     INIT.call_once(|| {
+        // 点透维护的工作线程：鼠标钩子只记坐标，样式修改在这里做
+        spawn_enforce_worker();
         let _ = thread::Builder::new()
             .name("tg-regions".into())
             .spawn(|| unsafe { editor_thread() });
@@ -166,6 +168,7 @@ pub fn clear(hwnd: isize) {
         v.retain(|(h, _)| *h != hwnd);
     }
     clear_hole_style(hwnd);
+    save_masks();
     restore_layered(hwnd);
     hide_visual();
 }
@@ -202,6 +205,122 @@ pub fn prune() {
 }
 
 /// 编辑结束用：等透明洞真正抓完下层快照再返回（否则主界面可能被拍进洞里）
+// ---------- 蒙版持久化：重启后按「进程 + 类名 + 标题」找回来 ----------
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct SavedMask {
+    exe: String,
+    class: String,
+    title: String,
+    regions: Vec<Region>,
+}
+
+fn masks_path() -> std::path::PathBuf {
+    crate::get_config_path().with_file_name("transglass_masks.json")
+}
+
+fn window_class(hwnd: HWND) -> String {
+    let mut buf: [u16; 256] = [0; 256];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
+fn save_masks() {
+    // 防抖：300ms 内只写一次
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if let Ok(mut last) = LAST.lock() {
+        if let Some(t) = *last {
+            if t.elapsed().as_millis() < 300 {
+                return;
+            }
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let map = match REGIONS.lock() {
+        Ok(v) => v.clone(),
+        Err(_) => return,
+    };
+    let mut out: Vec<SavedMask> = Vec::new();
+    for (h, regions) in map.iter() {
+        let hwnd = unsafe { HWND(*h as *mut _) };
+        let Some(exe) = (unsafe { crate::process_exe_name(hwnd) }) else {
+            continue;
+        };
+        out.push(SavedMask {
+            exe,
+            class: window_class(hwnd),
+            title: unsafe { crate::get_window_title(hwnd) },
+            regions: regions.clone(),
+        });
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&out) {
+        let _ = std::fs::write(masks_path(), text);
+    }
+}
+
+unsafe extern "system" fn collect_windows(hwnd: HWND, l: LPARAM) -> BOOL {
+    let wins = &mut *(l.0 as *mut Vec<(isize, String, String, String)>);
+    if IsWindowVisible(hwnd).as_bool() && !crate::is_own_hwnd(hwnd) {
+        if let Some(exe) = crate::process_exe_name(hwnd) {
+            wins.push((hwnd.0 as isize, exe, window_class(hwnd), crate::get_window_title(hwnd)));
+        }
+    }
+    TRUE
+}
+
+/// 启动后恢复上次的蒙版（按 exe + 类名匹配，标题优先）。
+pub fn restore_saved_masks() {
+    let Ok(text) = std::fs::read_to_string(masks_path()) else {
+        return;
+    };
+    let Ok(list) = serde_json::from_str::<Vec<SavedMask>>(text.trim_start_matches('\u{feff}')) else {
+        return;
+    };
+    let mut wins: Vec<(isize, String, String, String)> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect_windows), LPARAM(&mut wins as *mut _ as isize));
+    }
+    for sm in list {
+        if sm.regions.is_empty() {
+            continue;
+        }
+        let exe_base = sm.exe.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+        let mut exact: isize = 0;
+        let mut loose: isize = 0;
+        for (h, exe, class, title) in &wins {
+            let eb = exe.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+            if eb != exe_base || *class != sm.class {
+                continue;
+            }
+            if *title == sm.title {
+                exact = *h;
+                break;
+            }
+            if loose == 0 {
+                loose = *h;
+            }
+        }
+        let target = if exact != 0 { exact } else { loose };
+        if target == 0 {
+            continue;
+        }
+        if let Ok(mut v) = REGIONS.lock() {
+            if !v.iter().any(|(h, _)| *h == target) {
+                v.push((target, sm.regions.clone()));
+                crate::log_region_debug(&format!(
+                    "restore target={target} n={} exe={exe_base} class={}",
+                    sm.regions.len(),
+                    sm.class
+                ));
+            }
+        }
+    }
+}
+
 pub fn set_regions(hwnd: isize, regions: Vec<Region>) {
     apply_regions(hwnd, regions, true);
 }
@@ -450,6 +569,7 @@ pub fn remove_region(hwnd: isize, idx: usize) {
         }
     }
     clear_hole_style(hwnd);
+    save_masks();
     if empty {
         restore_layered(hwnd);
         hide_visual();
