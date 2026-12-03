@@ -188,6 +188,8 @@ const WM_RELOAD_HOTKEYS: u32 = WM_APP + 77;
 
 /// 热键优先模式：true = 用 WH_KEYBOARD_LL 抢在其它程序前面吞掉组合键
 static PRIORITY_MODE: AtomicBool = AtomicBool::new(false);
+/// 热键总开关：false 时所有热键/侧键动作直接放行
+static HOTKEYS_ENABLED: AtomicBool = AtomicBool::new(true);
 static KEYBOARD_HOOK: AtomicIsize = AtomicIsize::new(0);
 /// 优先模式下当前生效的组合键快照：(注册 id, modifiers 位, vk)
 static HOTKEY_MATCH: RwLock<Vec<(i32, u32, u32)>> = RwLock::new(Vec::new());
@@ -235,7 +237,7 @@ unsafe extern "system" fn keyboard_priority_hook(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code < 0 || !PRIORITY_MODE.load(Ordering::Relaxed) {
+    if code < 0 || !PRIORITY_MODE.load(Ordering::Relaxed) || !HOTKEYS_ENABLED.load(Ordering::Relaxed) {
         return CallNextHookEx(None, code, wparam, lparam);
     }
     let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
@@ -520,8 +522,9 @@ struct MouseBindings {
 impl Default for MouseBindings {
     fn default() -> Self {
         Self {
-            xbutton1: MouseAction::Decrease,
-            xbutton2: MouseAction::Increase,
+            // 侧键默认不绑任何动作：用户没配置就不要自己生效
+            xbutton1: MouseAction::None,
+            xbutton2: MouseAction::None,
         }
     }
 }
@@ -1082,6 +1085,14 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
             _ => None,
         };
         if let Some(vk) = mouse_vk {
+            if !HOTKEYS_ENABLED.load(Ordering::Relaxed) {
+                return CallNextHookEx(
+                    HHOOK(MOUSE_HOOK.load(Ordering::SeqCst) as *mut _),
+                    code,
+                    wparam,
+                    lparam,
+                );
+            }
             let mods = current_hotkey_mods();
             let hit = HOTKEY_MATCH.read().ok().and_then(|list| {
                 list.iter()
@@ -1101,6 +1112,14 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         }
 
         if msg == WM_XBUTTONDOWN {
+            if !HOTKEYS_ENABLED.load(Ordering::Relaxed) {
+                return CallNextHookEx(
+                    HHOOK(MOUSE_HOOK.load(Ordering::SeqCst) as *mut _),
+                    code,
+                    wparam,
+                    lparam,
+                );
+            }
             let button = ((info.mouseData >> 16) & 0xffff) as u16;
             let action = if let Ok(r) = MOUSE_BINDINGS.read() {
                 match button {
@@ -1728,6 +1747,8 @@ struct TransGlassApp {
     /// 开始录入的时间（刚点「录入」的那一下鼠标左键不算）
     hotkey_capture_at: Option<std::time::Instant>,
     hotkey_priority_ui: bool,
+    /// hotkey master switch (UI)
+    hotkeys_enabled_ui: bool,
     ui_state: UiState,
     always_on_top: bool,
     last_geo: Option<[f32; 4]>,
@@ -1865,6 +1886,7 @@ impl TransGlassApp {
             hotkey_capture: None,
             hotkey_capture_at: None,
             hotkey_priority_ui: current_priority_flag(),
+            hotkeys_enabled_ui: current_hotkeys_enabled_flag(),
             ui_state,
             always_on_top,
             last_geo: None,
@@ -4006,6 +4028,9 @@ struct HotkeyConfig {
     /// true = 用低级键盘钩子强占组合键（即使被其它程序占用也能生效）
     #[serde(default)]
     hotkey_priority: Option<bool>,
+    /// 总开关：关掉后所有键盘/鼠标副键热键都不生效（默认开）
+    #[serde(default)]
+    hotkeys_enabled: Option<bool>,
 }
 
 fn default_select_session_spec() -> HotkeySpec {
@@ -4030,6 +4055,7 @@ fn default_config() -> HotkeyConfig {
             xbutton2: Some("increase".into()),
         }),
         hotkey_priority: Some(false),
+        hotkeys_enabled: Some(true),
     }
 }
 
@@ -4062,7 +4088,30 @@ fn load_or_create_hotkey_config() -> HotkeyConfig {
             // 记事本/某些编辑器存 UTF-8 会带 BOM，serde_json 不认，先剥掉
             let text = data.trim_start_matches('\u{feff}');
             match serde_json::from_str::<HotkeyConfig>(text) {
-                Ok(cfg) => return cfg,
+                Ok(mut cfg) => {
+                    // 迁移旧默认：侧键 1/2 曾经默认绑定「减/增透明度」，用户没主动配过也生效。
+                    // 检测到这对旧默认就清掉（用户真想要可以自己在设置里重新绑）。
+                    let mut changed = false;
+                    if let Some(m) = cfg.mouse.as_mut() {
+                        let x1 = m.xbutton1.as_deref().map(|s| s.trim().to_ascii_lowercase());
+                        let x2 = m.xbutton2.as_deref().map(|s| s.trim().to_ascii_lowercase());
+                        if x1.as_deref() == Some("decrease") && x2.as_deref() == Some("increase") {
+                            m.xbutton1 = None;
+                            m.xbutton2 = None;
+                            changed = true;
+                        }
+                    }
+                    if cfg.hotkeys_enabled.is_none() {
+                        cfg.hotkeys_enabled = Some(true);
+                        changed = true;
+                    }
+                    if changed {
+                        if let Ok(txt) = serde_json::to_string_pretty(&cfg) {
+                            let _ = fs::write(&path, txt);
+                        }
+                    }
+                    return cfg;
+                }
                 Err(e) => {
                     let backup = backup_broken_config(&path);
                     push_issue(format!(
@@ -4466,6 +4515,17 @@ unsafe fn reload_hotkeys_and_mouse() {
     let cfg = load_or_create_hotkey_config();
     unregister_all_hotkeys();
     set_mouse_bindings(&cfg);
+    let enabled = cfg.hotkeys_enabled.unwrap_or(true);
+    HOTKEYS_ENABLED.store(enabled, Ordering::SeqCst);
+    if !enabled {
+        // 总开关关掉：不注册任何热键，侧键也不响应
+        uninstall_keyboard_priority_hook();
+        if let Ok(mut w) = MOUSE_BINDINGS.write() {
+            w.xbutton1 = MouseAction::None;
+            w.xbutton2 = MouseAction::None;
+        }
+        return;
+    }
 
     // 热键优先模式：用低级键盘钩子强占组合键；否则走普通的系统热键注册
     let priority = cfg.hotkey_priority.unwrap_or(false);
@@ -4493,6 +4553,25 @@ fn save_priority_flag(enabled: bool) -> Result<(), String> {
     let path = get_config_path();
     let mut cfg = load_or_create_hotkey_config();
     cfg.hotkey_priority = Some(enabled);
+    let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| e.to_string())?;
+    request_hotkey_reload();
+    Ok(())
+}
+
+fn current_hotkeys_enabled_flag() -> bool {
+    fs::read_to_string(get_config_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HotkeyConfig>(raw.trim_start_matches('\u{feff}')).ok())
+        .and_then(|cfg| cfg.hotkeys_enabled)
+        .unwrap_or(true)
+}
+
+/// 保存热键总开关并立即生效。
+fn save_hotkeys_enabled_flag(enabled: bool) -> Result<(), String> {
+    let path = get_config_path();
+    let mut cfg = load_or_create_hotkey_config();
+    cfg.hotkeys_enabled = Some(enabled);
     let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(&path, text).map_err(|e| e.to_string())?;
     request_hotkey_reload();
@@ -7421,6 +7500,18 @@ impl TransGlassApp {
     fn settings_page_hotkeys(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("快捷键").size(18.0).color(TEXT_PRIMARY));
         ui.add_space(2.0);
+        let mut hk_on = self.hotkeys_enabled_ui;
+        if ui
+            .checkbox(&mut hk_on, "启用快捷键（含鼠标侧键）")
+            .on_hover_text("关掉后所有快捷键和鼠标侧键动作都不生效")
+            .changed()
+        {
+            self.hotkeys_enabled_ui = hk_on;
+            if let Err(e) = save_hotkeys_enabled_flag(hk_on) {
+                push_issue(format!("保存快捷键总开关失败: {e}"));
+            }
+        }
+        ui.add_space(4.0);
         let mut priority = self.hotkey_priority_ui;
         if ui
             .checkbox(&mut priority, "快捷键优先（被别的程序占用时也强制生效）")

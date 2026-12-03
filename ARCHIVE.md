@@ -1,6 +1,6 @@
 # TransGlass 项目归档 / 上下文总结
 
-> 归档时间：2026-11-28　·　对应版本：**v2.31.6**
+> 归档时间：2026-11-28　·　对应版本：**v2.31.7**
 > 这篇是给"人"和"AI 助手"共用的：换成新对话、换台机器，读完这份就能接上手。
 
 ---
@@ -13,7 +13,7 @@
 | 仓库 | <https://github.com/railgun-1145/TransGlass>（分支 `unified`，推送目标 `master`） |
 | 发布 | <https://github.com/railgun-1145/TransGlass/releases> |
 | 教程 | [docs/使用教程.md](docs/使用教程.md)（软件里「帮助」按钮直达） |
-| 当前版本 | **v2.31.6** |
+| 当前版本 | **v2.31.7** |
 | 技术栈 | Rust 1.94 + eframe/egui 0.28 + tray-icon 0.19 + windows 0.58 + image 0.25 |
 | 形态 | 单 exe、免登录、本地运行；Inno Setup 安装包（安装路径可选） |
 | 部署目录 | `E:\新建文件夹\TransGlass\`（开发机上的实际运行位置） |
@@ -161,6 +161,7 @@ skins/*.png      9 个皮肤（alex/ari/efe/kai/makena/noor/steve/sunny/zuri）
 | 2.31.4 | **洞冻在原地/重影**：`follow_visual` 的跟随定时器会在抓快照期间（目标被隐藏）的 early-return 里被 `KillTimer`，而 `capture_visual` 画完不重挂 → 覆盖层画一次就冻住。现在抓完快照/刷新后都 `SetTimer` 重挂 |
 | 2.31.5 | **跟随定时器永不杀**：`follow_visual` 不再在 early-return 里 `KillTimer`（临时状态会把跟随永久停掉→洞冻在原地/重影）；抓後快照/刷新后都重挂定时器。实测：窗口从 (1400,470) 移到 (1250,550) 时，GPU 洞窗口跟着移 |
 | 2.31.6 | **蒙版持久化**：重启后蒙版不再丢（`transglass_masks.json`，按「进程 + 类名 + 标题」找回窗口）；改蒙版时 300ms 防抖写盘 |
+| 2.31.7 | **快捷键总开关 + 侧键默认解绑**：设置里新增「启用快捷键（含鼠标侧键）」开关；`MouseBindings::default` 侧键改为不绑；加迁移：检测到旧默认侧键（decrease/increase）就自动清掉 |
 
 ---
 
@@ -348,6 +349,7 @@ gh release create v<版本> "dist\installer\TransGlass_<版本>_Setup.exe" "D:\T
 | v2.31.4 | `dist\installer\TransGlass_2.31.4_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.31.4.zip` | ✅ |
 | v2.31.5 | `dist\installer\TransGlass_2.31.5_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.31.5.zip` | ✅ |
 | v2.31.6 | `dist\installer\TransGlass_2.31.6_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.31.6.zip` | ✅ |
+| v2.31.7 | `dist\installer\TransGlass_2.31.7_Setup.exe` | `D:\TransGlass-dist\TransGlass_2.31.7.zip` | ✅ |
 > 爱发电没有上传 API，需要人工把同一个 `TransGlass_<版本>.zip` 传上去。
 
 ---
